@@ -24,7 +24,7 @@ struct BrokenCamApp: App {
     }
 }
 
-// MARK: - Camera Modes & Aspect Ratio
+// MARK: - Modes & Settings
 
 enum CameraMode: String, CaseIterable, Identifiable {
     case timeLapse = "TIME-LAPSE"
@@ -43,6 +43,20 @@ enum CameraMode: String, CaseIterable, Identifiable {
             return true
         case .photo, .portrait, .pano:
             return false
+        }
+    }
+}
+
+enum TriStateSetting: String, CaseIterable {
+    case auto = "Auto"
+    case on = "On"
+    case off = "Off"
+
+    var next: TriStateSetting {
+        switch self {
+        case .auto: return .on
+        case .on: return .off
+        case .off: return .auto
         }
     }
 }
@@ -73,26 +87,40 @@ struct CameraMainView: View {
     @ObservedObject var camera: CameraService
 
     @State private var mode: CameraMode = .photo
-    @State private var flash: FlashSetting = .off
+    @State private var flash: FlashSetting = .auto
+    @State private var liveSetting: TriStateSetting = .auto
+    @State private var nightSetting: TriStateSetting = .auto
     @State private var aspect: AspectSetting = .fourThree
     @State private var timerSeconds: Int = 0
     @State private var countdownRemaining: Int = 0
     @State private var countdownTask: Task<Void, Never>?
 
-    @State private var showDrawer = false
-    @State private var selectedZoom = "1×"
-    @State private var flipRotation: Double = 0
-    @State private var showThumbnailSheet = false
-    @State private var livePhotoOff = true
+    @State private var showControlsPanel = false
+    @State private var showApertureDial = false
+    @State private var apertureValue: Double = 2.8
+
+    @State private var frontZoomedIn = false
+    @State private var backZoomLabel = "1×"
+    private let backZoomOptions = ["0.5", "1×", "2", "3"]
 
     @State private var videoQualityIndex = 0
     private let videoQualities = ["HD · 30", "4K · 30", "4K · 60"]
-    private let backZoomOptions = ["0.5", "1×", "2", "3"]
-    private let frontZoomOptions = ["0.7×", "1×"]
+
+    @State private var shutterPressed = false
+    @State private var flipRotation: Double = 0
+    @State private var flipTransitionOpacity: Double = 0
+    @State private var showThumbnailSheet = false
+
+    @State private var focusPoint: CGPoint?
+    @State private var focusTask: Task<Void, Never>?
 
     @State private var panoArrowMovesRight = true
     @State private var panoActive = false
 
+    @State private var modeDragOffset: CGFloat = 0
+    @State private var lastHoveredModeIndex: Int = 4
+
+    private let modeItemWidth: CGFloat = 86
     private let selectionHaptic = UISelectionFeedbackGenerator()
     private let impactHaptic = UIImpactFeedbackGenerator(style: .light)
 
@@ -101,136 +129,160 @@ struct CameraMainView: View {
             Color.black.ignoresSafeArea()
 
             VStack(spacing: 0) {
-                topBar
-                    .padding(.top, 8)
-                    .padding(.horizontal, 18)
-                    .padding(.bottom, 10)
+                topStatusCluster
+                    .padding(.top, 16)
+                    .padding(.bottom, 22)
 
-                // Viewfinder container
                 viewfinderArea
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
 
-                // Expandable options drawer (when ^ is tapped)
-                if showDrawer && !camera.isRecording {
-                    optionsDrawer
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
-
-                // Bottom modes + shutter
-                bottomControls
-                    .padding(.top, 12)
-                    .padding(.bottom, 22)
+                bottomArea
                     .background(Color.black)
             }
         }
         .sheet(isPresented: $showThumbnailSheet) {
             LatestPhotoSheet(image: camera.lastThumbnail)
         }
-        .onChange(of: mode) { _ in
+        .onChange(of: mode) { newMode in
+            if let idx = CameraMode.allCases.firstIndex(of: newMode) {
+                lastHoveredModeIndex = idx
+            }
             panoActive = false
             countdownTask?.cancel()
             countdownRemaining = 0
             if camera.isRecording {
                 camera.stopRecording()
             }
-            if mode == .video || mode == .sloMo || mode == .cinematic || mode == .timeLapse {
-                selectedZoom = "1×"
+            if newMode != .photo && newMode != .portrait && newMode != .cinematic {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    showApertureDial = false
+                }
             }
         }
     }
 
-    // MARK: - Top Bar
+    // MARK: - Top Compact Icon Cluster
 
-    private var topBar: some View {
+    private var topStatusCluster: some View {
         ZStack {
             if camera.isRecording {
-                HStack(spacing: 6) {
+                HStack(spacing: 7) {
                     Circle()
                         .fill(Color.red)
-                        .frame(width: 7, height: 7)
+                        .frame(width: 8, height: 8)
                     Text(formatDuration(camera.recordingSeconds))
                         .font(.system(size: 14, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(.white)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(Color.red.opacity(0.28), in: Capsule())
-            } else {
-                HStack {
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(Color.red.opacity(0.3), in: Capsule())
+                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+            } else if mode == .video {
+                HStack(spacing: 22) {
+                    flashTopButton
                     Button {
-                        flash = flash.next
+                        videoQualityIndex = (videoQualityIndex + 1) % videoQualities.count
                         selectionHaptic.selectionChanged()
                     } label: {
-                        Image(systemName: flash.systemImage)
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(flash == .off ? Color.white.opacity(0.8) : Color.yellow)
-                            .frame(width: 32, height: 32)
-                            .overlay(
-                                Circle()
-                                    .stroke(flash == .off ? Color.white.opacity(0.35) : Color.yellow, lineWidth: 1)
-                            )
-                    }
-
-                    Spacer()
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            showDrawer.toggle()
-                        }
-                    } label: {
-                        Image(systemName: "chevron.up")
+                        Text(videoQualities[videoQualityIndex])
                             .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.9))
-                            .rotationEffect(.degrees(showDrawer ? 180 : 0))
-                            .frame(width: 28, height: 28)
-                            .background(Color.white.opacity(0.16), in: Circle())
-                    }
-
-                    Spacer()
-
-                    if mode == .video {
-                        Button {
-                            videoQualityIndex = (videoQualityIndex + 1) % videoQualities.count
-                            selectionHaptic.selectionChanged()
-                        } label: {
-                            Text(videoQualities[videoQualityIndex])
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(.white.opacity(0.9))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(Color.white.opacity(0.14), in: Capsule())
-                        }
-                    } else if mode == .sloMo {
-                        Text("HD · 240")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.9))
-                            .padding(.horizontal, 8)
+                            .foregroundStyle(.white.opacity(0.95))
+                            .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(Color.white.opacity(0.14), in: Capsule())
-                    } else if mode == .cinematic {
-                        Text("1080 · 30")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.9))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(Color.white.opacity(0.14), in: Capsule())
-                    } else {
-                        Button {
-                            livePhotoOff.toggle()
-                            selectionHaptic.selectionChanged()
-                        } label: {
-                            Image(systemName: livePhotoOff ? "livephoto.slash" : "livephoto")
-                                .font(.system(size: 18, weight: .medium))
-                                .foregroundStyle(livePhotoOff ? Color.white.opacity(0.75) : Color.yellow)
-                                .frame(width: 32, height: 32)
-                        }
+                            .background(Color.white.opacity(0.12), in: Capsule())
                     }
+                    nightTopButton
+                }
+            } else if mode == .sloMo {
+                HStack(spacing: 22) {
+                    flashTopButton
+                    Text("HD · 240")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.95))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.12), in: Capsule())
+                }
+            } else {
+                HStack(spacing: 24) {
+                    flashTopButton
+                    liveTopButton
+                    nightTopButton
                 }
             }
         }
-        .frame(height: 36)
+        .frame(height: 30)
+        .animation(.easeInOut(duration: 0.2), value: camera.isRecording)
+    }
+
+    private var flashTopButton: some View {
+        Button {
+            flash = flash.next
+            selectionHaptic.selectionChanged()
+        } label: {
+            Image(systemName: flash.systemImage)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(flash == .on ? Color.yellow : (flash == .off ? Color.white.opacity(0.55) : Color.white))
+                .frame(width: 28, height: 28)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var liveTopButton: some View {
+        Button {
+            liveSetting = liveSetting.next
+            selectionHaptic.selectionChanged()
+        } label: {
+            ZStack(alignment: .bottomTrailing) {
+                Image(systemName: liveSetting == .off ? "livephoto.slash" : "livephoto")
+                    .font(.system(size: 21, weight: .medium))
+                    .foregroundStyle(liveSetting == .on ? Color.yellow : (liveSetting == .off ? Color.white.opacity(0.55) : Color.white))
+                if liveSetting == .auto {
+                    autoBadge
+                        .offset(x: 4, y: 2)
+                }
+            }
+            .frame(width: 28, height: 28)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var nightTopButton: some View {
+        Button {
+            nightSetting = nightSetting.next
+            selectionHaptic.selectionChanged()
+        } label: {
+            ZStack(alignment: .bottomTrailing) {
+                Image(systemName: nightSetting == .off ? "moon.fill" : "moon.fill")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(nightSetting == .on ? Color.yellow : (nightSetting == .off ? Color.white.opacity(0.45) : Color.white))
+                    .overlay {
+                        if nightSetting == .off {
+                            Rectangle()
+                                .fill(Color.white.opacity(0.85))
+                                .frame(width: 22, height: 2)
+                                .rotationEffect(.degrees(-45))
+                        }
+                    }
+                if nightSetting == .auto {
+                    autoBadge
+                        .offset(x: 4, y: 2)
+                }
+            }
+            .frame(width: 28, height: 28)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var autoBadge: some View {
+        Text("A")
+            .font(.system(size: 8.5, weight: .heavy))
+            .foregroundStyle(.black)
+            .frame(width: 12, height: 12)
+            .background(Color.white, in: Circle())
     }
 
     // MARK: - Viewfinder
@@ -238,96 +290,168 @@ struct CameraMainView: View {
     private var viewfinderArea: some View {
         GeometryReader { geo in
             let targetWidth = geo.size.width
-            let ratioHeight = min(geo.size.height, targetWidth / aspect.ratio)
+            let activeRatio = mode == .video ? (9.0 / 16.0) : aspect.ratio
+            let frameHeight = min(geo.size.height, targetWidth / activeRatio)
 
             ZStack {
-                // Live front preview ONLY when flipped to selfie camera; back camera stays pure black.
-                if camera.position == .front && camera.isFrontAuthorized {
-                    CameraPreviewView(session: camera.session)
-                        .frame(width: targetWidth, height: mode == .video ? geo.size.height : ratioHeight)
-                        .clipped()
-                } else {
-                    Color.black
-                        .frame(width: targetWidth, height: mode == .video ? geo.size.height : ratioHeight)
+                // Real live preview ONLY for front selfie camera; back camera stays pure black.
+                Group {
+                    if camera.position == .front && camera.isFrontAuthorized {
+                        CameraPreviewView(session: camera.session)
+                            .scaleEffect(frontZoomedIn ? 1.28 : 1.0)
+                            .animation(.spring(response: 0.34, dampingFraction: 0.84), value: frontZoomedIn)
+                    } else {
+                        Color.black
+                    }
                 }
+                .frame(width: targetWidth, height: frameHeight)
+                .clipped()
 
-                // Subtle white blink on front selfie capture
+                // Flip transition veil
+                Color.black
+                    .opacity(flipTransitionOpacity)
+                    .frame(width: targetWidth, height: frameHeight)
+                    .allowsHitTesting(false)
+
+                // White shutter blink on selfie photo capture
                 if camera.flashPulse {
-                    Color.white.opacity(0.85)
-                        .frame(width: targetWidth, height: ratioHeight)
+                    Color.white.opacity(0.88)
+                        .frame(width: targetWidth, height: frameHeight)
                         .allowsHitTesting(false)
                 }
 
-                // Self-timer countdown overlay (front camera)
+                // Tap-to-focus yellow reticle (selfie only)
+                if let point = focusPoint {
+                    Rectangle()
+                        .stroke(Color.yellow, lineWidth: 1.5)
+                        .frame(width: 68, height: 68)
+                        .position(point)
+                        .allowsHitTesting(false)
+                        .transition(.scale(scale: 1.25).combined(with: .opacity))
+                }
+
+                // Self-timer countdown number
                 if countdownRemaining > 0 {
                     Text("\(countdownRemaining)")
                         .font(.system(size: 88, weight: .bold, design: .rounded))
                         .foregroundStyle(.white)
-                        .shadow(radius: 10)
+                        .shadow(color: .black.opacity(0.5), radius: 10)
+                        .allowsHitTesting(false)
                 }
 
-                // Mode-specific viewfinder overlays
+                // Mode-specific overlays & floating bottom viewfinder toggle
                 VStack {
                     if mode == .cinematic {
-                        HStack(spacing: 4) {
-                            Image(systemName: "f.cursive")
-                                .font(.system(size: 12, weight: .bold))
-                            Text("2.8")
-                                .font(.system(size: 11, weight: .semibold))
-                        }
-                        .foregroundStyle(.yellow)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Color.black.opacity(0.55), in: Capsule())
-                        .padding(.top, 12)
+                        Text(String(format: "f %.1f", apertureValue))
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(.yellow)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(glassFill, in: Capsule())
+                            .overlay(Capsule().stroke(glassStroke, lineWidth: 0.8))
+                            .padding(.top, 14)
                     }
 
                     Spacer()
 
                     if mode == .pano {
                         panoGuideOverlay
-                            .padding(.bottom, 54)
-                    }
-
-                    if mode == .portrait {
+                            .padding(.bottom, 56)
+                    } else if mode == .portrait {
                         Text("NATURAL LIGHT")
                             .font(.system(size: 11, weight: .bold))
                             .tracking(0.8)
                             .foregroundStyle(.yellow)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 5)
-                            .background(Color.black.opacity(0.55), in: Capsule())
+                            .background(glassFill, in: Capsule())
+                            .overlay(Capsule().stroke(glassStroke, lineWidth: 0.8))
                             .padding(.bottom, 8)
                     }
 
                     if mode != .pano && !camera.isRecording {
-                        zoomBar
+                        viewfinderZoomControl
                             .padding(.bottom, 14)
                     }
                 }
-                .frame(width: targetWidth, height: mode == .video ? geo.size.height : ratioHeight)
+                .frame(width: targetWidth, height: frameHeight)
+
+                // Floating controls popup overlay (when 6-dot grid tapped)
+                if showControlsPanel && !camera.isRecording {
+                    VStack {
+                        Spacer()
+                        controlsGlassPanel
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 12)
+                    }
+                    .frame(width: targetWidth, height: frameHeight)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
+            .onTapGesture { location in
+                guard camera.position == .front, camera.isFrontAuthorized else { return }
+                showControlsPanel = false
+                triggerFocusReticle(at: location)
+            }
             .gesture(
                 DragGesture(minimumDistance: 30)
                     .onEnded { value in
                         guard abs(value.translation.width) > abs(value.translation.height) else { return }
-                        let all = CameraMode.allCases
-                        guard let idx = all.firstIndex(of: mode) else { return }
-                        if value.translation.width < -35 && idx < all.count - 1 {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                mode = all[idx + 1]
-                            }
-                            selectionHaptic.selectionChanged()
-                        } else if value.translation.width > 35 && idx > 0 {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                mode = all[idx - 1]
-                            }
-                            selectionHaptic.selectionChanged()
+                        if value.translation.width < -35 {
+                            stepMode(by: 1)
+                        } else if value.translation.width > 35 {
+                            stepMode(by: -1)
                         }
                     }
             )
+        }
+    }
+
+    @ViewBuilder
+    private var viewfinderZoomControl: some View {
+        if camera.position == .front {
+            // Exact iOS 26 selfie wide/crop circular toggle button
+            Button {
+                selectionHaptic.selectionChanged()
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                    frontZoomedIn.toggle()
+                }
+            } label: {
+                Image(systemName: frontZoomedIn ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    .background(Color.black.opacity(0.35), in: Circle())
+                    .background(.ultraThinMaterial.opacity(0.45), in: Circle())
+                    .overlay(Circle().stroke(Color.white.opacity(0.28), lineWidth: 0.8))
+            }
+            .buttonStyle(.plain)
+        } else {
+            // Rear zoom pills (viewfinder remains pitch black)
+            HStack(spacing: 8) {
+                ForEach(backZoomOptions, id: \.self) { label in
+                    let isActive = backZoomLabel == label
+                    Button {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
+                            backZoomLabel = label
+                        }
+                        selectionHaptic.selectionChanged()
+                    } label: {
+                        Text(label)
+                            .font(.system(size: isActive ? 12 : 11, weight: .semibold))
+                            .foregroundStyle(isActive ? Color.yellow : Color.white.opacity(0.9))
+                            .frame(width: isActive ? 34 : 28, height: isActive ? 34 : 28)
+                            .background(isActive ? Color.white.opacity(0.18) : Color.clear, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(glassFill, in: Capsule())
+            .overlay(Capsule().stroke(glassStroke, lineWidth: 0.8))
         }
     }
 
@@ -365,109 +489,109 @@ struct CameraMainView: View {
         }
     }
 
-    private var zoomBar: some View {
-        let options = (camera.position == .front) ? frontZoomOptions : backZoomOptions
-        return HStack(spacing: 10) {
-            ForEach(options, id: \.self) { label in
-                let isActive = (selectedZoom == label) || (!options.contains(selectedZoom) && label == "1×")
-                Button {
-                    selectedZoom = label
-                    selectionHaptic.selectionChanged()
-                } label: {
-                    Text(label)
-                        .font(.system(size: isActive ? 12 : 11, weight: .semibold))
-                        .foregroundStyle(isActive ? Color.yellow : Color.white.opacity(0.9))
-                        .frame(width: isActive ? 34 : 28, height: isActive ? 34 : 28)
-                        .background(isActive ? Color.white.opacity(0.16) : Color.clear, in: Circle())
-                }
-            }
-        }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .background(Color.black.opacity(0.45), in: Capsule())
-    }
+    // MARK: - Glass Controls Overlay Panel (6-dot grid button)
 
-    // MARK: - Options Drawer
-
-    private var optionsDrawer: some View {
-        HStack(spacing: 28) {
-            drawerButton(icon: flash.systemImage, label: flash.rawValue.capitalized, active: flash != .off) {
+    private var controlsGlassPanel: some View {
+        HStack(spacing: 16) {
+            panelItem(icon: flash.systemImage, label: flash.rawValue.capitalized, active: flash == .on) {
                 flash = flash.next
             }
-            drawerButton(icon: "aspectratio", label: aspect.rawValue, active: aspect != .fourThree) {
-                aspect = aspect.next
+            panelItem(icon: liveSetting == .off ? "livephoto.slash" : "livephoto", label: liveSetting.rawValue, active: liveSetting == .on) {
+                liveSetting = liveSetting.next
             }
-            drawerButton(icon: "timer", label: timerSeconds == 0 ? "Off" : "\(timerSeconds)s", active: timerSeconds > 0) {
-                timerSeconds = (timerSeconds == 0) ? 3 : (timerSeconds == 3 ? 10 : 0)
+            panelItem(icon: "moon.fill", label: nightSetting.rawValue, active: nightSetting == .on) {
+                nightSetting = nightSetting.next
+            }
+            panelItem(icon: "aspectratio", label: aspect.rawValue, active: aspect != .fourThree) {
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                    aspect = aspect.next
+                }
+            }
+            panelItem(icon: "timer", label: timerSeconds == 0 ? "Off" : "\(timerSeconds)s", active: timerSeconds > 0) {
+                timerSeconds = timerSeconds == 0 ? 3 : (timerSeconds == 3 ? 10 : 0)
             }
         }
-        .padding(.vertical, 10)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
         .frame(maxWidth: .infinity)
-        .background(Color.white.opacity(0.06))
+        .background(Color.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .background(.ultraThinMaterial.opacity(0.4), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .stroke(glassStroke, lineWidth: 0.9)
+        )
     }
 
-    private func drawerButton(icon: String, label: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private func panelItem(icon: String, label: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button {
             selectionHaptic.selectionChanged()
             action()
         } label: {
-            VStack(spacing: 3) {
+            VStack(spacing: 5) {
                 Image(systemName: icon)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(size: 16, weight: .semibold))
                 Text(label)
                     .font(.system(size: 10, weight: .semibold))
+                    .lineLimit(1)
             }
-            .foregroundStyle(active ? Color.yellow : Color.white.opacity(0.85))
+            .foregroundStyle(active ? Color.yellow : Color.white.opacity(0.9))
+            .frame(maxWidth: .infinity)
         }
+        .buttonStyle(.plain)
     }
 
-    // MARK: - Bottom Controls
+    // MARK: - Bottom Area (Shutter Row + Liquid-Glass Mode Slider Row)
 
-    private var bottomControls: some View {
-        VStack(spacing: 18) {
-            // Scrollable centered mode strip
-            GeometryReader { geo in
-                ScrollViewReader { proxy in
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 20) {
-                            Spacer()
-                                .frame(width: max(0, geo.size.width / 2 - 42))
-
-                            ForEach(CameraMode.allCases) { item in
-                                Button {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                                        mode = item
-                                    }
-                                    selectionHaptic.selectionChanged()
-                                } label: {
-                                    Text(item.rawValue)
-                                        .font(.system(size: 12, weight: mode == item ? .bold : .medium))
-                                        .tracking(0.6)
-                                        .foregroundStyle(mode == item ? Color.yellow : Color.white.opacity(0.75))
-                                        .fixedSize()
-                                }
-                                .id(item)
-                            }
-
-                            Spacer()
-                                .frame(width: max(0, geo.size.width / 2 - 42))
-                        }
-                    }
-                    .onAppear {
-                        proxy.scrollTo(mode, anchor: .center)
-                    }
-                    .onChange(of: mode) { newMode in
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                            proxy.scrollTo(newMode, anchor: .center)
-                        }
-                    }
-                }
+    private var bottomArea: some View {
+        VStack(spacing: 20) {
+            if showApertureDial && !camera.isRecording {
+                apertureDial
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
-            .frame(height: 24)
 
-            // Shutter row
+            // Upper Row: f | Shutter | 6-dot controls grid
             HStack {
-                // Gallery thumbnail button
+                Button {
+                    selectionHaptic.selectionChanged()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        showControlsPanel = false
+                        showApertureDial.toggle()
+                    }
+                } label: {
+                    Image(systemName: "f.cursive")
+                        .font(.system(size: 19, weight: .medium))
+                        .foregroundStyle(showApertureDial ? Color.yellow : Color.white)
+                        .frame(width: 46, height: 46)
+                        .background(glassCircleBackground(highlighted: showApertureDial))
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                shutterButton
+
+                Spacer()
+
+                Button {
+                    selectionHaptic.selectionChanged()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        showApertureDial = false
+                        showControlsPanel.toggle()
+                    }
+                } label: {
+                    sixDotGridIcon
+                        .foregroundStyle(showControlsPanel ? Color.yellow : Color.white)
+                        .frame(width: 46, height: 46)
+                        .background(glassCircleBackground(highlighted: showControlsPanel))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 34)
+            .padding(.top, 20)
+
+            // Lower Row: Circular Thumbnail | Floating Glass Mode Slider | Circular Flip Button
+            HStack(spacing: 16) {
+                // Circular Gallery Thumbnail
                 Button {
                     showThumbnailSheet = true
                 } label: {
@@ -477,78 +601,279 @@ struct CameraMainView: View {
                                 .resizable()
                                 .scaledToFill()
                         } else {
-                            Color.white.opacity(0.08)
+                            Color.white.opacity(0.1)
                         }
                     }
-                    .frame(width: 48, height: 48)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(Color.white.opacity(0.2), lineWidth: 1)
-                    )
-                }
-
-                Spacer()
-
-                // Shutter button (works on selfie camera, completely inert on back camera)
-                Button(action: handleShutterTap) {
-                    shutterGraphic
+                    .frame(width: 46, height: 46)
+                    .clipShape(Circle())
+                    .overlay(Circle().stroke(Color.white.opacity(0.24), lineWidth: 0.9))
                 }
                 .buttonStyle(.plain)
 
-                Spacer()
+                // Floating Liquid-Glass Mode Slider Pill
+                liquidGlassModeSlider
+                    .frame(maxWidth: .infinity)
 
-                // Flip camera button (switches between dead back camera and live selfie camera)
+                // Circular Flip Camera Button
                 Button {
                     impactHaptic.impactOccurred()
-                    withAnimation(.spring(response: 0.35, dampingFraction: 0.72)) {
+                    withAnimation(.spring(response: 0.36, dampingFraction: 0.72)) {
                         flipRotation += 180
                     }
-                    selectedZoom = "1×"
+                    flipTransitionOpacity = 0.9
+                    withAnimation(.easeOut(duration: 0.24).delay(0.08)) {
+                        flipTransitionOpacity = 0
+                    }
+                    frontZoomedIn = false
                     camera.toggleCamera()
                 } label: {
-                    Image(systemName: "arrow.triangle.2.circlepath.camera")
-                        .font(.system(size: 22, weight: .regular))
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 19, weight: .semibold))
                         .foregroundStyle(.white)
                         .rotationEffect(.degrees(flipRotation))
-                        .frame(width: 48, height: 48)
-                        .background(Color.white.opacity(0.15), in: Circle())
+                        .frame(width: 46, height: 46)
+                        .background(glassCircleBackground(highlighted: false))
                 }
+                .buttonStyle(.plain)
             }
-            .padding(.horizontal, 28)
+            .padding(.horizontal, 26)
+            .padding(.bottom, 16)
         }
     }
 
-    private var shutterGraphic: some View {
-        ZStack {
-            Circle()
-                .stroke(Color.white, lineWidth: 4)
-                .frame(width: 74, height: 74)
+    private var apertureDial: some View {
+        VStack(spacing: 6) {
+            Text(String(format: "f %.1f", apertureValue))
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(.yellow)
+            Slider(value: $apertureValue, in: 1.4...16.0, step: 0.1)
+                .tint(.yellow)
+                .padding(.horizontal, 36)
+        }
+        .padding(.top, 8)
+    }
 
-            if mode == .pano && panoActive {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.white)
-                    .frame(width: 30, height: 30)
-            } else if camera.isRecording {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(Color.red)
-                    .frame(width: 30, height: 30)
-            } else if mode.isVideoStyle {
-                Circle()
-                    .fill(Color.red)
-                    .frame(width: 60, height: 60)
-            } else {
-                Circle()
-                    .fill(Color.white)
-                    .frame(width: 60, height: 60)
+    private var sixDotGridIcon: some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 4) {
+                Circle().frame(width: 4, height: 4)
+                Circle().frame(width: 4, height: 4)
+                Circle().frame(width: 4, height: 4)
+            }
+            HStack(spacing: 4) {
+                Circle().frame(width: 4, height: 4)
+                Circle().frame(width: 4, height: 4)
+                Circle().frame(width: 4, height: 4)
             }
         }
-        .animation(.easeInOut(duration: 0.16), value: camera.isRecording)
+    }
+
+    private var shutterButton: some View {
+        Button {
+            handleShutterTap()
+        } label: {
+            ZStack {
+                // Outer ring
+                Circle()
+                    .stroke(Color.white.opacity(0.92), lineWidth: 3.5)
+                    .frame(width: 78, height: 78)
+                    .background(Color.white.opacity(0.08), in: Circle())
+
+                // Inner shutter shape
+                if mode == .pano && panoActive {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.white)
+                        .frame(width: 30, height: 30)
+                } else if camera.isRecording {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.red)
+                        .frame(width: 30, height: 30)
+                } else if mode.isVideoStyle {
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 62, height: 62)
+                } else {
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: 64, height: 64)
+                }
+            }
+            .scaleEffect(shutterPressed ? 0.91 : 1.0)
+            .animation(.spring(response: 0.18, dampingFraction: 0.65), value: shutterPressed)
+            .animation(.easeInOut(duration: 0.16), value: camera.isRecording)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Liquid-Glass Pill Mode Slider
+
+    private var liquidGlassModeSlider: some View {
+        let all = CameraMode.allCases
+        let activeIdx = all.firstIndex(of: mode) ?? 4
+        let midIdx = CGFloat(all.count - 1) / 2.0
+        let trackOffset = (midIdx - CGFloat(activeIdx)) * modeItemWidth + modeDragOffset
+
+        return Capsule()
+            .fill(Color.white.opacity(0.09))
+            .overlay {
+                // Raised inner glass highlight pill behind the active mode
+                Capsule()
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.18), Color.white.opacity(0.09)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(width: 86, height: 36)
+                    .overlay(
+                        Capsule()
+                            .stroke(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.45), Color.white.opacity(0.12), Color.white.opacity(0.28)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.9
+                            )
+                    )
+            }
+            .overlay {
+                // Fixed-width scrolling track safely inside overlay so it never expands the capsule
+                HStack(spacing: 0) {
+                    ForEach(Array(all.enumerated()), id: \.element.id) { idx, item in
+                        let isActive = idx == activeIdx
+                        Button {
+                            if item != mode {
+                                withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+                                    mode = item
+                                }
+                                selectionHaptic.selectionChanged()
+                            }
+                        } label: {
+                            Text(item.rawValue)
+                                .font(.system(size: 12, weight: isActive ? .bold : .semibold))
+                                .tracking(0.35)
+                                .foregroundStyle(isActive ? Color.yellow : Color.white.opacity(0.82))
+                                .lineLimit(1)
+                                .frame(width: modeItemWidth, height: 44)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .offset(x: trackOffset)
+                .mask(
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: .black, location: 0.17),
+                            .init(color: .black, location: 0.83),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+            }
+            .overlay(Capsule().stroke(glassStroke, lineWidth: 0.85))
+            .frame(height: 46)
+            .clipShape(Capsule())
+            .contentShape(Capsule())
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 6)
+                    .onChanged { value in
+                        modeDragOffset = value.translation.width
+                        let shifted = Int((CGFloat(activeIdx) - value.translation.width / modeItemWidth).rounded())
+                        let clamped = min(max(shifted, 0), all.count - 1)
+                        if clamped != lastHoveredModeIndex {
+                            lastHoveredModeIndex = clamped
+                            selectionHaptic.selectionChanged()
+                        }
+                    }
+                    .onEnded { value in
+                        let delta = value.predictedEndTranslation.width
+                        let shifted = Int((CGFloat(activeIdx) - delta / modeItemWidth).rounded())
+                        let target = min(max(shifted, 0), all.count - 1)
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                            modeDragOffset = 0
+                            mode = all[target]
+                        }
+                        lastHoveredModeIndex = target
+                    }
+            )
+    }
+
+    // MARK: - Glass Styling Helpers
+
+    private var glassFill: some ShapeStyle {
+        LinearGradient(
+            colors: [Color.white.opacity(0.14), Color.white.opacity(0.08)],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
+    private var glassStroke: some ShapeStyle {
+        LinearGradient(
+            colors: [Color.white.opacity(0.38), Color.white.opacity(0.08), Color.white.opacity(0.24)],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
+    private func glassCircleBackground(highlighted: Bool) -> some View {
+        Circle()
+            .fill(
+                LinearGradient(
+                    colors: highlighted
+                        ? [Color.white.opacity(0.24), Color.white.opacity(0.12)]
+                        : [Color.white.opacity(0.14), Color.white.opacity(0.08)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .overlay(Circle().stroke(glassStroke, lineWidth: 0.9))
+    }
+
+    // MARK: - Actions
+
+    private func stepMode(by offset: Int) {
+        let all = CameraMode.allCases
+        guard let idx = all.firstIndex(of: mode) else { return }
+        let next = min(max(idx + offset, 0), all.count - 1)
+        guard next != idx else { return }
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+            mode = all[next]
+        }
+        selectionHaptic.selectionChanged()
+    }
+
+    private func triggerFocusReticle(at point: CGPoint) {
+        focusTask?.cancel()
+        withAnimation(.spring(response: 0.22, dampingFraction: 0.72)) {
+            focusPoint = point
+        }
+        focusTask = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .milliseconds(900))
+            } catch {
+                return
+            }
+            withAnimation(.easeOut(duration: 0.25)) {
+                focusPoint = nil
+            }
+        }
     }
 
     private func handleShutterTap() {
         // Back camera intentionally remains completely dead / unresponsive.
         guard camera.position == .front, camera.isFrontAuthorized else { return }
+
+        shutterPressed = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            shutterPressed = false
+        }
 
         if mode == .pano {
             panoActive.toggle()
