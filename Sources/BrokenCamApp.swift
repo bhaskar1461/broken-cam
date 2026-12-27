@@ -109,8 +109,6 @@ struct CameraMainView: View {
     @State private var shutterPressed = false
     @State private var flipRotation: Double = 0
     @State private var flipTransitionOpacity: Double = 0
-    @State private var showThumbnailSheet = false
-
     @State private var focusPoint: CGPoint?
     @State private var focusTask: Task<Void, Never>?
 
@@ -120,9 +118,27 @@ struct CameraMainView: View {
     @State private var modeDragOffset: CGFloat = 0
     @State private var lastHoveredModeIndex: Int = 4
 
-    private let modeItemWidth: CGFloat = 86
+    private let modeSpacing: CGFloat = 20
+    private let modeFontSize: CGFloat = 12.5
     private let selectionHaptic = UISelectionFeedbackGenerator()
     private let impactHaptic = UIImpactFeedbackGenerator(style: .light)
+
+    private var modeMetrics: (widths: [CGFloat], offsetsFromCenter: [CGFloat], totalWidth: CGFloat) {
+        let font = UIFont.systemFont(ofSize: modeFontSize, weight: .semibold)
+        let widths = CameraMode.allCases.map { item -> CGFloat in
+            let size = (item.rawValue as NSString).size(withAttributes: [.font: font])
+            return ceil(size.width) + 2
+        }
+        let total = widths.reduce(0, +) + modeSpacing * CGFloat(max(0, widths.count - 1))
+        var cursor: CGFloat = 0
+        var offsets: [CGFloat] = []
+        for w in widths {
+            let center = cursor + w / 2.0
+            offsets.append(center - total / 2.0)
+            cursor += w + modeSpacing
+        }
+        return (widths, offsets, total)
+    }
 
     var body: some View {
         ZStack {
@@ -140,9 +156,6 @@ struct CameraMainView: View {
                 bottomArea
                     .background(Color.black)
             }
-        }
-        .sheet(isPresented: $showThumbnailSheet) {
-            LatestPhotoSheet(image: camera.lastThumbnail)
         }
         .onChange(of: mode) { newMode in
             if let idx = CameraMode.allCases.firstIndex(of: newMode) {
@@ -542,9 +555,17 @@ struct CameraMainView: View {
 
     // MARK: - Bottom Area (Shutter Row + Liquid-Glass Mode Slider Row)
 
+    private var showsApertureButton: Bool {
+        mode == .photo || mode == .portrait || mode == .cinematic
+    }
+
+    private var showsControlsButton: Bool {
+        mode != .pano
+    }
+
     private var bottomArea: some View {
         VStack(spacing: 20) {
-            if showApertureDial && !camera.isRecording {
+            if showApertureDial && showsApertureButton && !camera.isRecording {
                 apertureDial
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
@@ -565,6 +586,8 @@ struct CameraMainView: View {
                         .background(glassCircleBackground(highlighted: showApertureDial))
                 }
                 .buttonStyle(.plain)
+                .opacity(showsApertureButton && !camera.isRecording ? 1 : 0)
+                .allowsHitTesting(showsApertureButton && !camera.isRecording)
 
                 Spacer()
 
@@ -585,15 +608,16 @@ struct CameraMainView: View {
                         .background(glassCircleBackground(highlighted: showControlsPanel))
                 }
                 .buttonStyle(.plain)
+                .opacity(showsControlsButton && !camera.isRecording ? 1 : 0)
+                .allowsHitTesting(showsControlsButton && !camera.isRecording)
             }
             .padding(.horizontal, 34)
             .padding(.top, 20)
 
-            // Lower Row: Circular Thumbnail | Floating Glass Mode Slider | Circular Flip Button
-            HStack(spacing: 16) {
-                // Circular Gallery Thumbnail
+            // Lower Row: Circular Thumbnail (opens real Photos) | Floating Glass Mode Slider | Circular Flip Button
+            HStack(spacing: 14) {
                 Button {
-                    showThumbnailSheet = true
+                    openPhotosApp()
                 } label: {
                     Group {
                         if let thumb = camera.lastThumbnail {
@@ -606,15 +630,13 @@ struct CameraMainView: View {
                     }
                     .frame(width: 46, height: 46)
                     .clipShape(Circle())
-                    .overlay(Circle().stroke(Color.white.opacity(0.24), lineWidth: 0.9))
+                    .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.8))
                 }
                 .buttonStyle(.plain)
 
-                // Floating Liquid-Glass Mode Slider Pill
                 liquidGlassModeSlider
                     .frame(maxWidth: .infinity)
 
-                // Circular Flip Camera Button
                 Button {
                     impactHaptic.impactOccurred()
                     withAnimation(.spring(response: 0.36, dampingFraction: 0.72)) {
@@ -636,7 +658,7 @@ struct CameraMainView: View {
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 26)
+            .padding(.horizontal, 24)
             .padding(.bottom, 16)
         }
     }
@@ -673,9 +695,9 @@ struct CameraMainView: View {
             handleShutterTap()
         } label: {
             ZStack {
-                // Outer ring
+                // Outer sleek dark-glass ring matching screenshot
                 Circle()
-                    .stroke(Color.white.opacity(0.92), lineWidth: 3.5)
+                    .stroke(Color.white.opacity(0.28), lineWidth: 1.5)
                     .frame(width: 78, height: 78)
                     .background(Color.white.opacity(0.08), in: Circle())
 
@@ -710,37 +732,40 @@ struct CameraMainView: View {
     private var liquidGlassModeSlider: some View {
         let all = CameraMode.allCases
         let activeIdx = all.firstIndex(of: mode) ?? 4
-        let midIdx = CGFloat(all.count - 1) / 2.0
-        let trackOffset = (midIdx - CGFloat(activeIdx)) * modeItemWidth + modeDragOffset
+        let metrics = modeMetrics
+        let activeOffset = metrics.offsetsFromCenter[activeIdx]
+        let trackOffset = -activeOffset + modeDragOffset
+        let pillWidth = metrics.widths[activeIdx] + 30
 
         return Capsule()
-            .fill(Color.white.opacity(0.09))
+            .fill(Color(red: 0.09, green: 0.09, blue: 0.1))
             .overlay {
-                // Raised inner glass highlight pill behind the active mode
+                // Raised dark-glass capsule tightly hugging the active mode label
                 Capsule()
                     .fill(
                         LinearGradient(
-                            colors: [Color.white.opacity(0.18), Color.white.opacity(0.09)],
+                            colors: [Color.white.opacity(0.14), Color.white.opacity(0.05)],
                             startPoint: .top,
                             endPoint: .bottom
                         )
                     )
-                    .frame(width: 86, height: 36)
+                    .frame(width: pillWidth, height: 38)
                     .overlay(
                         Capsule()
                             .stroke(
                                 LinearGradient(
-                                    colors: [Color.white.opacity(0.45), Color.white.opacity(0.12), Color.white.opacity(0.28)],
+                                    colors: [Color.white.opacity(0.38), Color.white.opacity(0.06), Color.white.opacity(0.22)],
                                     startPoint: .top,
                                     endPoint: .bottom
                                 ),
-                                lineWidth: 0.9
+                                lineWidth: 0.85
                             )
                     )
+                    .animation(.spring(response: 0.3, dampingFraction: 0.86), value: mode)
             }
             .overlay {
-                // Fixed-width scrolling track safely inside overlay so it never expands the capsule
-                HStack(spacing: 0) {
+                // Tightly spaced variable-width track smoothly dissolving into both capsule edges
+                HStack(spacing: modeSpacing) {
                     ForEach(Array(all.enumerated()), id: \.element.id) { idx, item in
                         let isActive = idx == activeIdx
                         Button {
@@ -752,11 +777,11 @@ struct CameraMainView: View {
                             }
                         } label: {
                             Text(item.rawValue)
-                                .font(.system(size: 12, weight: isActive ? .bold : .semibold))
-                                .tracking(0.35)
-                                .foregroundStyle(isActive ? Color.yellow : Color.white.opacity(0.82))
+                                .font(.system(size: modeFontSize, weight: .semibold))
+                                .tracking(0.3)
+                                .foregroundStyle(isActive ? Color(red: 1.0, green: 0.84, blue: 0.04) : Color.white.opacity(0.84))
                                 .lineLimit(1)
-                                .frame(width: modeItemWidth, height: 44)
+                                .frame(width: metrics.widths[idx], height: 46)
                         }
                         .buttonStyle(.plain)
                     }
@@ -767,8 +792,10 @@ struct CameraMainView: View {
                     LinearGradient(
                         stops: [
                             .init(color: .clear, location: 0.0),
-                            .init(color: .black, location: 0.17),
-                            .init(color: .black, location: 0.83),
+                            .init(color: .black.opacity(0.15), location: 0.08),
+                            .init(color: .black, location: 0.24),
+                            .init(color: .black, location: 0.76),
+                            .init(color: .black.opacity(0.15), location: 0.92),
                             .init(color: .clear, location: 1.0)
                         ],
                         startPoint: .leading,
@@ -776,25 +803,34 @@ struct CameraMainView: View {
                     )
                 )
             }
-            .overlay(Capsule().stroke(glassStroke, lineWidth: 0.85))
+            .overlay(
+                Capsule()
+                    .stroke(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.18), Color.white.opacity(0.05), Color.white.opacity(0.12)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.7
+                    )
+            )
             .frame(height: 46)
             .clipShape(Capsule())
             .contentShape(Capsule())
             .highPriorityGesture(
-                DragGesture(minimumDistance: 6)
+                DragGesture(minimumDistance: 5)
                     .onChanged { value in
                         modeDragOffset = value.translation.width
-                        let shifted = Int((CGFloat(activeIdx) - value.translation.width / modeItemWidth).rounded())
-                        let clamped = min(max(shifted, 0), all.count - 1)
-                        if clamped != lastHoveredModeIndex {
-                            lastHoveredModeIndex = clamped
+                        let targetCenter = activeOffset - value.translation.width
+                        let nearest = nearestModeIndex(to: targetCenter, in: metrics.offsetsFromCenter)
+                        if nearest != lastHoveredModeIndex {
+                            lastHoveredModeIndex = nearest
                             selectionHaptic.selectionChanged()
                         }
                     }
                     .onEnded { value in
-                        let delta = value.predictedEndTranslation.width
-                        let shifted = Int((CGFloat(activeIdx) - delta / modeItemWidth).rounded())
-                        let target = min(max(shifted, 0), all.count - 1)
+                        let predictedCenter = activeOffset - value.predictedEndTranslation.width
+                        let target = nearestModeIndex(to: predictedCenter, in: metrics.offsetsFromCenter)
                         withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
                             modeDragOffset = 0
                             mode = all[target]
@@ -802,6 +838,19 @@ struct CameraMainView: View {
                         lastHoveredModeIndex = target
                     }
             )
+    }
+
+    private func nearestModeIndex(to target: CGFloat, in offsets: [CGFloat]) -> Int {
+        var bestIdx = 0
+        var bestDist = abs(offsets[0] - target)
+        for i in 1..<offsets.count {
+            let d = abs(offsets[i] - target)
+            if d < bestDist {
+                bestDist = d
+                bestIdx = i
+            }
+        }
+        return bestIdx
     }
 
     // MARK: - Glass Styling Helpers
@@ -837,6 +886,11 @@ struct CameraMainView: View {
     }
 
     // MARK: - Actions
+
+    private func openPhotosApp() {
+        guard let url = URL(string: "photos-redirect://") else { return }
+        UIApplication.shared.open(url)
+    }
 
     private func stepMode(by offset: Int) {
         let all = CameraMode.allCases

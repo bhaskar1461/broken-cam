@@ -69,12 +69,27 @@ final class CameraService: NSObject, ObservableObject {
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 DispatchQueue.main.async {
                     self?.isFrontAuthorized = granted
+                    self?.requestPhotoLibraryThumbnailAccessIfNeeded()
                 }
             }
         } else {
             DispatchQueue.main.async {
                 self.isFrontAuthorized = (status == .authorized)
+                self.requestPhotoLibraryThumbnailAccessIfNeeded()
             }
+        }
+    }
+
+    private func requestPhotoLibraryThumbnailAccessIfNeeded() {
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        if status == .notDetermined {
+            PHPhotoLibrary.requestAuthorization(for: .readWrite) { [weak self] newStatus in
+                if newStatus == .authorized || newStatus == .limited {
+                    self?.loadLatestLibraryThumbnailIfAuthorized()
+                }
+            }
+        } else if status == .authorized || status == .limited {
+            loadLatestLibraryThumbnailIfAuthorized()
         }
     }
 
@@ -101,6 +116,7 @@ final class CameraService: NSObject, ObservableObject {
     }
 
     func handleDidBecomeActive() {
+        loadLatestLibraryThumbnailIfAuthorized()
         if position == .front {
             startFrontCameraIfPermitted()
         }
