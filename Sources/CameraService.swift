@@ -157,6 +157,7 @@ final class CameraService: NSObject, ObservableObject {
     private var pendingFilter: CameraFilter = .original
     private var pendingStyle: PhotoStylePreset = .standard
     private var desiredExposureBias: Float = 0.0
+    private var desiredVideoPreset: AVCaptureSession.Preset = .hd1920x1080
 
     var isBackCamera: Bool { position == .back }
 
@@ -197,14 +198,16 @@ final class CameraService: NSObject, ObservableObject {
         }
     }
 
-    func switchToPosition(_ target: AVCaptureDevice.Position) {
-        guard position != target else { return }
-        toggleCamera()
+    @discardableResult
+    func switchToPosition(_ target: AVCaptureDevice.Position) -> Bool {
+        guard position != target else { return false }
+        return toggleCamera()
     }
 
-    func toggleCamera() {
+    @discardableResult
+    func toggleCamera() -> Bool {
         // Debounce rapid Flip-button spam so AVCaptureSession never stalls
-        guard !isTogglingCamera else { return }
+        guard !isTogglingCamera else { return false }
         isTogglingCamera = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
             self?.isTogglingCamera = false
@@ -219,11 +222,10 @@ final class CameraService: NSObject, ObservableObject {
 
         if nextPosition == .front {
             startFrontCameraIfPermitted()
-            startVolumeShutterObserver()
         } else {
-            stopVolumeShutterObserver()
             stopSession()
         }
+        return true
     }
 
     func setExposureBias(_ bias: Float) {
@@ -242,9 +244,11 @@ final class CameraService: NSObject, ObservableObject {
     }
 
     func applyVideoQuality(_ quality: VideoQualityPreset) {
+        let desired = quality.sessionPreset
         sessionQueue.async { [weak self] in
-            guard let self, self.isConfiguredForFront else { return }
-            let desired = quality.sessionPreset
+            guard let self else { return }
+            self.desiredVideoPreset = desired
+            guard self.isConfiguredForFront else { return }
             let fallback: AVCaptureSession.Preset = self.session.canSetSessionPreset(desired) ? desired : .high
             guard self.session.sessionPreset != fallback else { return }
             self.session.beginConfiguration()
@@ -263,22 +267,26 @@ final class CameraService: NSObject, ObservableObject {
 
     func handleDidBecomeActive() {
         loadLatestLibraryThumbnailIfAuthorized()
+        startVolumeShutterObserver()
         if position == .front {
             startFrontCameraIfPermitted()
-            startVolumeShutterObserver()
         }
     }
 
-    // MARK: - Volume Button Shutter (Selfie Camera)
+    // MARK: - Volume Button Shutter (Active in Foreground, Suppresses HUD)
 
-    private func startVolumeShutterObserver() {
+    func startVolumeShutterObserver() {
         guard volumeObservation == nil else { return }
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playback, options: [.mixWithOthers])
+            if audioInput != nil {
+                try session.setCategory(.playAndRecord, options: [.mixWithOthers, .defaultToSpeaker])
+            } else {
+                try session.setCategory(.playback, options: [.mixWithOthers])
+            }
             try session.setActive(true)
         } catch {
-            // Best-effort only; ignore if audio session is busy with recording.
+            // Best-effort only; ignore if audio session is busy.
         }
 
         savedVolume = session.outputVolume
@@ -316,7 +324,7 @@ final class CameraService: NSObject, ObservableObject {
     }
 
     private func handleVolumeEvent(oldVol: Float?, newVol: Float?) {
-        guard position == .front, isFrontAuthorized, let newVol else { return }
+        guard let newVol else { return }
         let now = Date()
 
         if let target = ignoreVolumeTarget, now < ignoreVolumeUntil, abs(newVol - target) < 0.01 {
@@ -399,7 +407,7 @@ final class CameraService: NSObject, ObservableObject {
         }
 
         session.beginConfiguration()
-        session.sessionPreset = .high
+        session.sessionPreset = session.canSetSessionPreset(desiredVideoPreset) ? desiredVideoPreset : .high
 
         if let existing = videoInput {
             session.removeInput(existing)

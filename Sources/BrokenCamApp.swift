@@ -142,6 +142,7 @@ struct CameraMainView: View {
     @State private var flipTransitionOpacity: Double = 0
     @State private var focusPoint: CGPoint?
     @State private var focusTask: Task<Void, Never>?
+    @State private var exposureDragStartEV: Double?
 
     @State private var panoArrowMovesRight = true
     @State private var panoActive = false
@@ -207,7 +208,15 @@ struct CameraMainView: View {
             camera.onVolumeShutter = {
                 handleShutterTap()
             }
+            camera.startVolumeShutterObserver()
             applyShortcutIfPending(router.pendingAction)
+        }
+        .onChange(of: camera.position) { _ in
+            panoActive = false
+            panoProgress = 0
+            focusPoint = nil
+            exposureDragStartEV = nil
+            showLightingPicker = false
         }
         .onChange(of: router.pendingAction) { action in
             applyShortcutIfPending(action)
@@ -465,10 +474,17 @@ struct CameraMainView: View {
                     .gesture(
                         DragGesture(minimumDistance: 2)
                             .onChanged { value in
-                                let clamped = min(max(exposureEV - Double(value.translation.height / 90.0), -2.0), 2.0)
+                                if exposureDragStartEV == nil {
+                                    exposureDragStartEV = exposureEV
+                                }
+                                let base = exposureDragStartEV ?? exposureEV
+                                let clamped = min(max(base - Double(value.translation.height / 90.0), -2.0), 2.0)
                                 camera.setExposureBias(Float(clamped))
                                 exposureEV = clamped
                                 extendFocusReticleTimer()
+                            }
+                            .onEnded { _ in
+                                exposureDragStartEV = nil
                             }
                     )
                     .transition(.scale(scale: 1.18).combined(with: .opacity))
@@ -1087,6 +1103,7 @@ struct CameraMainView: View {
                     .frame(maxWidth: .infinity)
 
                 Button {
+                    guard camera.toggleCamera() else { return }
                     impactHaptic.impactOccurred()
                     withAnimation(.spring(response: 0.36, dampingFraction: 0.72)) {
                         flipRotation += 180
@@ -1096,7 +1113,10 @@ struct CameraMainView: View {
                         flipTransitionOpacity = 0
                     }
                     frontZoomedIn = false
-                    camera.toggleCamera()
+                    panoActive = false
+                    panoProgress = 0
+                    focusPoint = nil
+                    exposureDragStartEV = nil
                 } label: {
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .font(.system(size: 19, weight: .semibold))
