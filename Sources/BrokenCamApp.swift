@@ -61,24 +61,11 @@ enum TriStateSetting: String, CaseIterable {
     }
 }
 
-enum AspectSetting: String, CaseIterable {
-    case fourThree = "4:3"
-    case sixteenNine = "16:9"
-    case square = "1:1"
-
-    var ratio: CGFloat {
-        switch self {
-        case .fourThree: return 3.0 / 4.0
-        case .sixteenNine: return 9.0 / 16.0
-        case .square: return 1.0
-        }
-    }
-
-    var next: AspectSetting {
-        let all = Self.allCases
-        let idx = all.firstIndex(of: self) ?? 0
-        return all[(idx + 1) % all.count]
-    }
+enum ControlsSubpanel: Equatable {
+    case none
+    case exposure
+    case styles
+    case filter
 }
 
 // MARK: - Main Camera View
@@ -89,19 +76,27 @@ struct CameraMainView: View {
     @State private var mode: CameraMode = .photo
     @State private var flash: FlashSetting = .auto
     @State private var liveSetting: TriStateSetting = .auto
-    @State private var nightSetting: TriStateSetting = .auto
+    @State private var nightSetting: TriStateSetting = .off
     @State private var aspect: AspectSetting = .fourThree
     @State private var timerSeconds: Int = 0
+    @State private var exposureEV: Double = 0.0
+    @State private var photoStyle: PhotoStylePreset = .standard
+    @State private var activeFilter: CameraFilter = .original
+    @State private var depthEnabled = false
+    @State private var apertureValue: Double = 2.8
+    @State private var resolution: ResolutionPreset = .heif24
+
     @State private var countdownRemaining: Int = 0
     @State private var countdownTask: Task<Void, Never>?
 
-    @State private var showControlsPanel = false
+    @State private var showControlsSheet = false
+    @State private var controlsSheetDragOffset: CGFloat = 0
+    @State private var controlsSubpanel: ControlsSubpanel = .none
     @State private var showApertureDial = false
-    @State private var apertureValue: Double = 2.8
 
     @State private var frontZoomedIn = false
     @State private var backZoomLabel = "1×"
-    private let backZoomOptions = ["0.5", "1×", "2", "3"]
+    private let backZoomOptions = [".5", "1×", "2"]
 
     @State private var videoQualityIndex = 0
     private let videoQualities = ["HD · 30", "4K · 30", "4K · 60"]
@@ -146,8 +141,8 @@ struct CameraMainView: View {
 
             VStack(spacing: 0) {
                 topStatusCluster
-                    .padding(.top, 16)
-                    .padding(.bottom, 22)
+                    .padding(.top, 14)
+                    .padding(.bottom, 18)
 
                 viewfinderArea
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -155,6 +150,13 @@ struct CameraMainView: View {
 
                 bottomArea
                     .background(Color.black)
+            }
+
+            // Frosted liquid-glass controls sheet matching screenshot
+            if showControlsSheet && !camera.isRecording {
+                controlsSheetOverlay
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .zIndex(20)
             }
         }
         .onChange(of: mode) { newMode in
@@ -192,7 +194,6 @@ struct CameraMainView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
                 .background(Color.red.opacity(0.3), in: Capsule())
-                .transition(.opacity.combined(with: .scale(scale: 0.92)))
             } else if mode == .video {
                 HStack(spacing: 22) {
                     flashTopButton
@@ -254,8 +255,7 @@ struct CameraMainView: View {
                     .font(.system(size: 21, weight: .medium))
                     .foregroundStyle(liveSetting == .on ? Color.yellow : (liveSetting == .off ? Color.white.opacity(0.55) : Color.white))
                 if liveSetting == .auto {
-                    autoBadge
-                        .offset(x: 4, y: 2)
+                    autoBadge.offset(x: 4, y: 2)
                 }
             }
             .frame(width: 28, height: 28)
@@ -269,20 +269,19 @@ struct CameraMainView: View {
             selectionHaptic.selectionChanged()
         } label: {
             ZStack(alignment: .bottomTrailing) {
-                Image(systemName: nightSetting == .off ? "moon.fill" : "moon.fill")
-                    .font(.system(size: 18, weight: .medium))
-                    .foregroundStyle(nightSetting == .on ? Color.yellow : (nightSetting == .off ? Color.white.opacity(0.45) : Color.white))
+                Image(systemName: "moon.stars")
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(nightSetting == .on ? Color.yellow : (nightSetting == .off ? Color.white.opacity(0.75) : Color.white))
                     .overlay {
                         if nightSetting == .off {
                             Rectangle()
-                                .fill(Color.white.opacity(0.85))
-                                .frame(width: 22, height: 2)
-                                .rotationEffect(.degrees(-45))
+                                .fill(Color.white)
+                                .frame(width: 24, height: 1.6)
+                                .rotationEffect(.degrees(45))
                         }
                     }
                 if nightSetting == .auto {
-                    autoBadge
-                        .offset(x: 4, y: 2)
+                    autoBadge.offset(x: 4, y: 2)
                 }
             }
             .frame(width: 28, height: 28)
@@ -300,6 +299,44 @@ struct CameraMainView: View {
 
     // MARK: - Viewfinder
 
+    private var previewSaturation: Double {
+        var sat = 1.0
+        switch photoStyle {
+        case .vibrant: sat *= 1.28
+        case .standard, .richContrast, .warm, .cool: break
+        }
+        switch activeFilter {
+        case .vivid: sat *= 1.38
+        case .dramatic: sat *= 0.72
+        case .mono, .silvertone, .noir: sat = 0.0
+        case .original: break
+        }
+        return sat
+    }
+
+    private var previewContrast: Double {
+        var c = 1.0
+        switch photoStyle {
+        case .richContrast: c *= 1.22
+        default: break
+        }
+        switch activeFilter {
+        case .vivid: c *= 1.1
+        case .dramatic: c *= 1.28
+        case .noir: c *= 1.35
+        case .silvertone: c *= 1.08
+        default: break
+        }
+        return c
+    }
+
+    private var previewBrightness: Double {
+        var b = 0.0
+        if photoStyle == .richContrast { b -= 0.02 }
+        if nightSetting == .on { b += 0.08 }
+        return b
+    }
+
     private var viewfinderArea: some View {
         GeometryReader { geo in
             let targetWidth = geo.size.width
@@ -307,11 +344,21 @@ struct CameraMainView: View {
             let frameHeight = min(geo.size.height, targetWidth / activeRatio)
 
             ZStack {
-                // Real live preview ONLY for front selfie camera; back camera stays pure black.
+                // Live preview ONLY on front selfie camera; back camera stays 100% pure black.
                 Group {
                     if camera.position == .front && camera.isFrontAuthorized {
                         CameraPreviewView(session: camera.session)
                             .scaleEffect(frontZoomedIn ? 1.28 : 1.0)
+                            .saturation(previewSaturation)
+                            .contrast(previewContrast)
+                            .brightness(previewBrightness)
+                            .overlay {
+                                if photoStyle == .warm {
+                                    Color.orange.opacity(0.11).blendMode(.softLight)
+                                } else if photoStyle == .cool {
+                                    Color.cyan.opacity(0.11).blendMode(.softLight)
+                                }
+                            }
                             .animation(.spring(response: 0.34, dampingFraction: 0.84), value: frontZoomedIn)
                     } else {
                         Color.black
@@ -319,21 +366,19 @@ struct CameraMainView: View {
                 }
                 .frame(width: targetWidth, height: frameHeight)
                 .clipped()
+                .animation(.spring(response: 0.3, dampingFraction: 0.85), value: aspect)
 
-                // Flip transition veil
                 Color.black
                     .opacity(flipTransitionOpacity)
                     .frame(width: targetWidth, height: frameHeight)
                     .allowsHitTesting(false)
 
-                // White shutter blink on selfie photo capture
                 if camera.flashPulse {
                     Color.white.opacity(0.88)
                         .frame(width: targetWidth, height: frameHeight)
                         .allowsHitTesting(false)
                 }
 
-                // Tap-to-focus yellow reticle (selfie only)
                 if let point = focusPoint {
                     Rectangle()
                         .stroke(Color.yellow, lineWidth: 1.5)
@@ -343,7 +388,6 @@ struct CameraMainView: View {
                         .transition(.scale(scale: 1.25).combined(with: .opacity))
                 }
 
-                // Self-timer countdown number
                 if countdownRemaining > 0 {
                     Text("\(countdownRemaining)")
                         .font(.system(size: 88, weight: .bold, design: .rounded))
@@ -352,7 +396,7 @@ struct CameraMainView: View {
                         .allowsHitTesting(false)
                 }
 
-                // Mode-specific overlays & floating bottom viewfinder toggle
+                // Overlays & bottom zoom / lighting cube controls
                 VStack {
                     if mode == .cinematic {
                         Text(String(format: "f %.1f", apertureValue))
@@ -360,7 +404,7 @@ struct CameraMainView: View {
                             .foregroundStyle(.yellow)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 5)
-                            .background(glassFill, in: Capsule())
+                            .background(Color.black.opacity(0.5), in: Capsule())
                             .overlay(Capsule().stroke(glassStroke, lineWidth: 0.8))
                             .padding(.top, 14)
                     }
@@ -377,35 +421,46 @@ struct CameraMainView: View {
                             .foregroundStyle(.yellow)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 5)
-                            .background(glassFill, in: Capsule())
+                            .background(Color.black.opacity(0.5), in: Capsule())
                             .overlay(Capsule().stroke(glassStroke, lineWidth: 0.8))
                             .padding(.bottom, 8)
                     }
 
                     if mode != .pano && !camera.isRecording {
-                        viewfinderZoomControl
-                            .padding(.bottom, 14)
+                        ZStack {
+                            viewfinderZoomControl
+
+                            // Floating Portrait / Depth cube icon at bottom-right matching Screenshot 2
+                            if depthEnabled || mode == .portrait {
+                                HStack {
+                                    Spacer()
+                                    Button {
+                                        selectionHaptic.selectionChanged()
+                                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                            showApertureDial.toggle()
+                                        }
+                                    } label: {
+                                        Image(systemName: "cube")
+                                            .font(.system(size: 20, weight: .medium))
+                                            .foregroundStyle(.yellow)
+                                            .frame(width: 38, height: 38)
+                                            .background(Color.black.opacity(0.42), in: Circle())
+                                            .overlay(Circle().stroke(Color.yellow.opacity(0.7), lineWidth: 0.9))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .padding(.trailing, 16)
+                                }
+                            }
+                        }
+                        .padding(.bottom, 14)
                     }
                 }
                 .frame(width: targetWidth, height: frameHeight)
-
-                // Floating controls popup overlay (when 6-dot grid tapped)
-                if showControlsPanel && !camera.isRecording {
-                    VStack {
-                        Spacer()
-                        controlsGlassPanel
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, 12)
-                    }
-                    .frame(width: targetWidth, height: frameHeight)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
             .onTapGesture { location in
                 guard camera.position == .front, camera.isFrontAuthorized else { return }
-                showControlsPanel = false
                 triggerFocusReticle(at: location)
             }
             .gesture(
@@ -425,7 +480,6 @@ struct CameraMainView: View {
     @ViewBuilder
     private var viewfinderZoomControl: some View {
         if camera.position == .front {
-            // Exact iOS 26 selfie wide/crop circular toggle button
             Button {
                 selectionHaptic.selectionChanged()
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
@@ -442,8 +496,7 @@ struct CameraMainView: View {
             }
             .buttonStyle(.plain)
         } else {
-            // Rear zoom pills (viewfinder remains pitch black)
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 ForEach(backZoomOptions, id: \.self) { label in
                     let isActive = backZoomLabel == label
                     Button {
@@ -453,18 +506,16 @@ struct CameraMainView: View {
                         selectionHaptic.selectionChanged()
                     } label: {
                         Text(label)
-                            .font(.system(size: isActive ? 12 : 11, weight: .semibold))
-                            .foregroundStyle(isActive ? Color.yellow : Color.white.opacity(0.9))
-                            .frame(width: isActive ? 34 : 28, height: isActive ? 34 : 28)
-                            .background(isActive ? Color.white.opacity(0.18) : Color.clear, in: Circle())
+                            .font(.system(size: isActive ? 13 : 12, weight: .semibold))
+                            .foregroundStyle(isActive ? Color(red: 1.0, green: 0.84, blue: 0.04) : Color.white.opacity(0.92))
+                            .frame(width: 36, height: 36)
+                            .background(isActive ? Color.white.opacity(0.16) : Color.clear, in: Circle())
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .background(glassFill, in: Capsule())
-            .overlay(Capsule().stroke(glassStroke, lineWidth: 0.8))
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
         }
     }
 
@@ -502,55 +553,324 @@ struct CameraMainView: View {
         }
     }
 
-    // MARK: - Glass Controls Overlay Panel (6-dot grid button)
+    // MARK: - Frosted Liquid-Glass Controls Sheet (Screenshot 1)
 
-    private var controlsGlassPanel: some View {
-        HStack(spacing: 16) {
-            panelItem(icon: flash.systemImage, label: flash.rawValue.capitalized, active: flash == .on) {
-                flash = flash.next
-            }
-            panelItem(icon: liveSetting == .off ? "livephoto.slash" : "livephoto", label: liveSetting.rawValue, active: liveSetting == .on) {
-                liveSetting = liveSetting.next
-            }
-            panelItem(icon: "moon.fill", label: nightSetting.rawValue, active: nightSetting == .on) {
-                nightSetting = nightSetting.next
-            }
-            panelItem(icon: "aspectratio", label: aspect.rawValue, active: aspect != .fourThree) {
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                    aspect = aspect.next
+    private var controlsSheetOverlay: some View {
+        ZStack(alignment: .bottom) {
+            Color.black.opacity(0.28)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    dismissControlsSheet()
                 }
+
+            VStack(spacing: 0) {
+                // Grabber pill
+                Capsule()
+                    .fill(Color.white.opacity(0.45))
+                    .frame(width: 40, height: 4)
+                    .padding(.top, 10)
+                    .padding(.bottom, 18)
+
+                // Subpanel (when Exposure / Styles / Filter is tapped)
+                if controlsSubpanel != .none {
+                    controlsSubpanelView
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 18)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+
+                // Exact 3x3 + centered Resolution grid from Screenshot 1
+                VStack(spacing: 22) {
+                    HStack(spacing: 0) {
+                        controlGridTile(label: "FLASH", active: flash == .on) {
+                            Image(systemName: flash.systemImage)
+                                .font(.system(size: 26, weight: .medium))
+                        } action: {
+                            flash = flash.next
+                        }
+
+                        controlGridTile(label: "LIVE", active: liveSetting == .on) {
+                            ZStack(alignment: .bottomTrailing) {
+                                Image(systemName: liveSetting == .off ? "livephoto.slash" : "livephoto")
+                                    .font(.system(size: 27, weight: .regular))
+                                if liveSetting == .auto {
+                                    autoBadge.offset(x: 5, y: 2)
+                                }
+                            }
+                        } action: {
+                            liveSetting = liveSetting.next
+                        }
+
+                        controlGridTile(label: "ASPECT", active: aspect != .fourThree) {
+                            ZStack {
+                                Image(systemName: "viewfinder")
+                                    .font(.system(size: 30, weight: .light))
+                                Text(aspect.rawValue)
+                                    .font(.system(size: 10, weight: .bold))
+                            }
+                        } action: {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                                aspect = aspect.next
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 0) {
+                        controlGridTile(label: "TIMER", active: timerSeconds > 0) {
+                            ZStack {
+                                Image(systemName: "timer")
+                                    .font(.system(size: 27, weight: .light))
+                                if timerSeconds == 0 {
+                                    Rectangle()
+                                        .fill(Color.white)
+                                        .frame(width: 28, height: 1.6)
+                                        .rotationEffect(.degrees(45))
+                                } else {
+                                    Text("\(timerSeconds)s")
+                                        .font(.system(size: 9, weight: .heavy))
+                                        .padding(2)
+                                        .background(Color.black.opacity(0.65), in: Capsule())
+                                        .offset(y: 12)
+                                }
+                            }
+                        } action: {
+                            timerSeconds = (timerSeconds == 0) ? 3 : (timerSeconds == 3 ? 10 : 0)
+                        }
+
+                        controlGridTile(label: "EXPOSURE", active: abs(exposureEV) > 0.05 || controlsSubpanel == .exposure) {
+                            VStack(spacing: 0) {
+                                Image(systemName: "plusminus")
+                                    .font(.system(size: 25, weight: .regular))
+                                if abs(exposureEV) > 0.05 {
+                                    Text(String(format: "%+.1f", exposureEV))
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(.yellow)
+                                }
+                            }
+                        } action: {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                controlsSubpanel = (controlsSubpanel == .exposure) ? .none : .exposure
+                            }
+                        }
+
+                        controlGridTile(label: "STYLES", active: photoStyle != .standard || controlsSubpanel == .styles) {
+                            Image(systemName: "square.stack.3d.up")
+                                .font(.system(size: 24, weight: .light))
+                        } action: {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                controlsSubpanel = (controlsSubpanel == .styles) ? .none : .styles
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 0) {
+                        controlGridTile(label: "FILTER", active: activeFilter != .original || controlsSubpanel == .filter) {
+                            Image(systemName: "camera.filters")
+                                .font(.system(size: 25, weight: .light))
+                        } action: {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                controlsSubpanel = (controlsSubpanel == .filter) ? .none : .filter
+                            }
+                        }
+
+                        controlGridTile(label: "DEPTH", active: depthEnabled) {
+                            Image(systemName: "f.cursive")
+                                .font(.system(size: 26, weight: .regular))
+                                .overlay {
+                                    if !depthEnabled {
+                                        Rectangle()
+                                            .fill(Color.white)
+                                            .frame(width: 24, height: 1.6)
+                                            .rotationEffect(.degrees(45))
+                                    }
+                                }
+                        } action: {
+                            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                depthEnabled.toggle()
+                                showApertureDial = depthEnabled
+                            }
+                        }
+
+                        controlGridTile(label: "NIGHT MODE", active: nightSetting == .on) {
+                            ZStack(alignment: .bottomTrailing) {
+                                Image(systemName: "moon.stars")
+                                    .font(.system(size: 24, weight: .light))
+                                    .overlay {
+                                        if nightSetting == .off {
+                                            Rectangle()
+                                                .fill(Color.white)
+                                                .frame(width: 28, height: 1.6)
+                                                .rotationEffect(.degrees(45))
+                                        }
+                                    }
+                                if nightSetting == .auto {
+                                    autoBadge.offset(x: 4, y: 2)
+                                }
+                            }
+                        } action: {
+                            nightSetting = nightSetting.next
+                        }
+                    }
+
+                    // Bottom centered RESOLUTION button
+                    controlGridTile(label: "RESOLUTION", active: resolution != .heif24) {
+                        VStack(spacing: 0) {
+                            Text(resolution.topLabel)
+                                .font(.system(size: 16, weight: .semibold))
+                            Text(resolution.bottomLabel)
+                                .font(.system(size: 14, weight: .medium))
+                        }
+                    } action: {
+                        resolution = resolution.next
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 30)
             }
-            panelItem(icon: "timer", label: timerSeconds == 0 ? "Off" : "\(timerSeconds)s", active: timerSeconds > 0) {
-                timerSeconds = timerSeconds == 0 ? 3 : (timerSeconds == 3 ? 10 : 0)
-            }
+            .frame(maxWidth: .infinity)
+            .background(
+                ZStack {
+                    Color.black.opacity(0.45)
+                    Rectangle().fill(.ultraThinMaterial)
+                        .opacity(0.68)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 36, style: .continuous))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 36, style: .continuous)
+                    .stroke(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.32), Color.white.opacity(0.08), Color.white.opacity(0.18)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.9
+                    )
+            )
+            .padding(.horizontal, 6)
+            .offset(y: max(0, controlsSheetDragOffset))
+            .gesture(
+                DragGesture(minimumDistance: 10)
+                    .onChanged { value in
+                        controlsSheetDragOffset = value.translation.height
+                    }
+                    .onEnded { value in
+                        if value.translation.height > 70 || value.predictedEndTranslation.height > 140 {
+                            dismissControlsSheet()
+                        } else {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.84)) {
+                                controlsSheetDragOffset = 0
+                            }
+                        }
+                    }
+            )
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity)
-        .background(Color.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .background(.ultraThinMaterial.opacity(0.4), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .stroke(glassStroke, lineWidth: 0.9)
-        )
     }
 
-    private func panelItem(icon: String, label: String, active: Bool, action: @escaping () -> Void) -> some View {
+    private func controlGridTile<Icon: View>(
+        label: String,
+        active: Bool,
+        @ViewBuilder icon: () -> Icon,
+        action: @escaping () -> Void
+    ) -> some View {
         Button {
             selectionHaptic.selectionChanged()
             action()
         } label: {
-            VStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 16, weight: .semibold))
+            VStack(spacing: 8) {
+                icon()
+                    .foregroundStyle(active ? Color(red: 1.0, green: 0.84, blue: 0.04) : Color.white)
+                    .frame(width: 68, height: 68)
+                    .background(Color.black.opacity(0.46), in: Circle())
+                    .overlay(
+                        Circle().stroke(
+                            active ? Color(red: 1.0, green: 0.84, blue: 0.04).opacity(0.6) : Color.white.opacity(0.1),
+                            lineWidth: active ? 1.2 : 0.6
+                        )
+                    )
+
                 Text(label)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .tracking(0.6)
+                    .foregroundStyle(active ? Color(red: 1.0, green: 0.84, blue: 0.04) : Color.white.opacity(0.92))
                     .lineLimit(1)
             }
-            .foregroundStyle(active ? Color.yellow : Color.white.opacity(0.9))
             .frame(maxWidth: .infinity)
         }
         .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var controlsSubpanelView: some View {
+        switch controlsSubpanel {
+        case .exposure:
+            VStack(spacing: 6) {
+                Text(String(format: "EXPOSURE %+.1f EV", exposureEV))
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.yellow)
+                Slider(value: $exposureEV, in: -2.0...2.0, step: 0.1)
+                    .tint(.yellow)
+                    .onChange(of: exposureEV) { newValue in
+                        camera.setExposureBias(Float(newValue))
+                    }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color.black.opacity(0.42), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+        case .styles:
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(PhotoStylePreset.allCases) { preset in
+                        let selected = (photoStyle == preset)
+                        Button {
+                            photoStyle = preset
+                            selectionHaptic.selectionChanged()
+                        } label: {
+                            Text(preset.rawValue)
+                                .font(.system(size: 12, weight: .semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .foregroundStyle(selected ? .black : .white)
+                                .background(selected ? Color.yellow : Color.white.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+        case .filter:
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(CameraFilter.allCases) { filter in
+                        let selected = (activeFilter == filter)
+                        Button {
+                            activeFilter = filter
+                            selectionHaptic.selectionChanged()
+                        } label: {
+                            Text(filter.rawValue)
+                                .font(.system(size: 12, weight: .semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 7)
+                                .foregroundStyle(selected ? .black : .white)
+                                .background(selected ? Color.yellow : Color.white.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+        case .none:
+            EmptyView()
+        }
+    }
+
+    private func dismissControlsSheet() {
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) {
+            showControlsSheet = false
+            controlsSheetDragOffset = 0
+            controlsSubpanel = .none
+        }
     }
 
     // MARK: - Bottom Area (Shutter Row + Liquid-Glass Mode Slider Row)
@@ -575,15 +895,16 @@ struct CameraMainView: View {
                 Button {
                     selectionHaptic.selectionChanged()
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                        showControlsPanel = false
-                        showApertureDial.toggle()
+                        depthEnabled.toggle()
+                        showApertureDial = depthEnabled
                     }
                 } label: {
+                    let isOn = depthEnabled || showApertureDial
                     Image(systemName: "f.cursive")
                         .font(.system(size: 19, weight: .medium))
-                        .foregroundStyle(showApertureDial ? Color.yellow : Color.white)
+                        .foregroundStyle(isOn ? Color(red: 1.0, green: 0.84, blue: 0.04) : Color.white)
                         .frame(width: 46, height: 46)
-                        .background(glassCircleBackground(highlighted: showApertureDial))
+                        .background(glassCircleBackground(highlighted: isOn))
                 }
                 .buttonStyle(.plain)
                 .opacity(showsApertureButton && !camera.isRecording ? 1 : 0)
@@ -597,15 +918,15 @@ struct CameraMainView: View {
 
                 Button {
                     selectionHaptic.selectionChanged()
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                        showApertureDial = false
-                        showControlsPanel.toggle()
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                        controlsSheetDragOffset = 0
+                        showControlsSheet = true
                     }
                 } label: {
                     sixDotGridIcon
-                        .foregroundStyle(showControlsPanel ? Color.yellow : Color.white)
+                        .foregroundStyle(.white)
                         .frame(width: 46, height: 46)
-                        .background(glassCircleBackground(highlighted: showControlsPanel))
+                        .background(glassCircleBackground(highlighted: false))
                 }
                 .buttonStyle(.plain)
                 .opacity(showsControlsButton && !camera.isRecording ? 1 : 0)
@@ -614,7 +935,7 @@ struct CameraMainView: View {
             .padding(.horizontal, 34)
             .padding(.top, 20)
 
-            // Lower Row: Circular Thumbnail (opens real Photos) | Floating Glass Mode Slider | Circular Flip Button
+            // Lower Row: Circular Thumbnail (opens real Photos) | Glass Mode Slider | Circular Flip Button
             HStack(spacing: 14) {
                 Button {
                     openPhotosApp()
@@ -695,13 +1016,11 @@ struct CameraMainView: View {
             handleShutterTap()
         } label: {
             ZStack {
-                // Outer sleek dark-glass ring matching screenshot
                 Circle()
                     .stroke(Color.white.opacity(0.28), lineWidth: 1.5)
                     .frame(width: 78, height: 78)
                     .background(Color.white.opacity(0.08), in: Circle())
 
-                // Inner shutter shape
                 if mode == .pano && panoActive {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(Color.white)
@@ -740,7 +1059,6 @@ struct CameraMainView: View {
         return Capsule()
             .fill(Color(red: 0.09, green: 0.09, blue: 0.1))
             .overlay {
-                // Raised dark-glass capsule tightly hugging the active mode label
                 Capsule()
                     .fill(
                         LinearGradient(
@@ -764,7 +1082,6 @@ struct CameraMainView: View {
                     .animation(.spring(response: 0.3, dampingFraction: 0.86), value: mode)
             }
             .overlay {
-                // Tightly spaced variable-width track smoothly dissolving into both capsule edges
                 HStack(spacing: modeSpacing) {
                     ForEach(Array(all.enumerated()), id: \.element.id) { idx, item in
                         let isActive = idx == activeIdx
@@ -855,14 +1172,6 @@ struct CameraMainView: View {
 
     // MARK: - Glass Styling Helpers
 
-    private var glassFill: some ShapeStyle {
-        LinearGradient(
-            colors: [Color.white.opacity(0.14), Color.white.opacity(0.08)],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-    }
-
     private var glassStroke: some ShapeStyle {
         LinearGradient(
             colors: [Color.white.opacity(0.38), Color.white.opacity(0.08), Color.white.opacity(0.24)],
@@ -872,17 +1181,18 @@ struct CameraMainView: View {
     }
 
     private func glassCircleBackground(highlighted: Bool) -> some View {
-        Circle()
+        let strokeColor: AnyShapeStyle = highlighted
+            ? AnyShapeStyle(Color(red: 1.0, green: 0.84, blue: 0.04))
+            : AnyShapeStyle(glassStroke)
+        return Circle()
             .fill(
                 LinearGradient(
-                    colors: highlighted
-                        ? [Color.white.opacity(0.24), Color.white.opacity(0.12)]
-                        : [Color.white.opacity(0.14), Color.white.opacity(0.08)],
+                    colors: [Color.white.opacity(0.14), Color.white.opacity(0.08)],
                     startPoint: .top,
                     endPoint: .bottom
                 )
             )
-            .overlay(Circle().stroke(glassStroke, lineWidth: 0.9))
+            .overlay(Circle().stroke(strokeColor, lineWidth: highlighted ? 1.15 : 0.9))
     }
 
     // MARK: - Actions
@@ -954,14 +1264,24 @@ struct CameraMainView: View {
                     }
                     if remaining == 0 {
                         countdownRemaining = 0
-                        camera.captureSelfiePhoto(flash: flash)
+                        camera.captureSelfiePhoto(
+                            flash: flash,
+                            aspect: aspect,
+                            filter: activeFilter,
+                            style: photoStyle
+                        )
                     } else {
                         countdownRemaining = remaining
                     }
                 }
             }
         } else {
-            camera.captureSelfiePhoto(flash: flash)
+            camera.captureSelfiePhoto(
+                flash: flash,
+                aspect: aspect,
+                filter: activeFilter,
+                style: photoStyle
+            )
         }
     }
 
@@ -1005,37 +1325,5 @@ final class PreviewContainerView: UIView {
 
     var previewLayer: AVCaptureVideoPreviewLayer {
         layer as! AVCaptureVideoPreviewLayer
-    }
-}
-
-// MARK: - Gallery Preview Sheet
-
-private struct LatestPhotoSheet: View {
-    let image: UIImage?
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            ZStack {
-                Color.black.ignoresSafeArea()
-                if let image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFit()
-                } else {
-                    Text("No Photos")
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                        .foregroundStyle(.white)
-                }
-            }
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbarBackground(Color.black, for: .navigationBar)
-        }
-        .preferredColorScheme(.dark)
     }
 }

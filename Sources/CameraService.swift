@@ -1,35 +1,98 @@
 import AVFoundation
+import CoreImage
 import Foundation
 import Photos
 import UIKit
 
 enum FlashSetting: String, CaseIterable {
-    case off
     case auto
     case on
+    case off
 
     var next: FlashSetting {
         switch self {
-        case .off: return .auto
         case .auto: return .on
         case .on: return .off
+        case .off: return .auto
         }
     }
 
     var systemImage: String {
         switch self {
-        case .off: return "bolt.slash.fill"
         case .auto: return "bolt.badge.a.fill"
         case .on: return "bolt.fill"
+        case .off: return "bolt.slash.fill"
         }
     }
 
     var avFlashMode: AVCaptureDevice.FlashMode {
         switch self {
-        case .off: return .off
         case .auto: return .auto
         case .on: return .on
+        case .off: return .off
         }
+    }
+}
+
+enum CameraFilter: String, CaseIterable, Identifiable {
+    case original = "Original"
+    case vivid = "Vivid"
+    case dramatic = "Dramatic"
+    case mono = "Mono"
+    case silvertone = "Silvertone"
+    case noir = "Noir"
+
+    var id: String { rawValue }
+}
+
+enum PhotoStylePreset: String, CaseIterable, Identifiable {
+    case standard = "Standard"
+    case richContrast = "Rich Contrast"
+    case vibrant = "Vibrant"
+    case warm = "Warm"
+    case cool = "Cool"
+
+    var id: String { rawValue }
+}
+
+enum AspectSetting: String, CaseIterable {
+    case fourThree = "4:3"
+    case sixteenNine = "16:9"
+    case square = "1:1"
+
+    var ratio: CGFloat {
+        switch self {
+        case .fourThree: return 3.0 / 4.0
+        case .sixteenNine: return 9.0 / 16.0
+        case .square: return 1.0
+        }
+    }
+
+    var next: AspectSetting {
+        let all = Self.allCases
+        let idx = all.firstIndex(of: self) ?? 0
+        return all[(idx + 1) % all.count]
+    }
+}
+
+enum ResolutionPreset: String, CaseIterable {
+    case heif24 = "HEIF\n24"
+    case heif12 = "HEIF\n12"
+    case jpeg12 = "JPEG\n12"
+    case raw12 = "RAW\n12"
+
+    var topLabel: String {
+        rawValue.components(separatedBy: "\n").first ?? "HEIF"
+    }
+
+    var bottomLabel: String {
+        rawValue.components(separatedBy: "\n").last ?? "24"
+    }
+
+    var next: ResolutionPreset {
+        let all = Self.allCases
+        let idx = all.firstIndex(of: self) ?? 0
+        return all[(idx + 1) % all.count]
     }
 }
 
@@ -44,6 +107,7 @@ final class CameraService: NSObject, ObservableObject {
     @Published private(set) var flashPulse = false
 
     private let sessionQueue = DispatchQueue(label: "com.brokencam.session")
+    private let ciContext = CIContext()
     private let photoOutput = AVCapturePhotoOutput()
     private let movieOutput = AVCaptureMovieFileOutput()
 
@@ -53,6 +117,12 @@ final class CameraService: NSObject, ObservableObject {
     private var isCapturingPhoto = false
     private var recordingTimer: Timer?
     private var activeTempVideoURL: URL?
+
+    // Stored for processing the next captured selfie photo
+    private var pendingAspect: AspectSetting = .fourThree
+    private var pendingFilter: CameraFilter = .original
+    private var pendingStyle: PhotoStylePreset = .standard
+    private var desiredExposureBias: Float = 0.0
 
     var isBackCamera: Bool { position == .back }
 
@@ -108,6 +178,21 @@ final class CameraService: NSObject, ObservableObject {
         }
     }
 
+    func setExposureBias(_ bias: Float) {
+        desiredExposureBias = bias
+        sessionQueue.async { [weak self] in
+            guard let self, let device = self.videoInput?.device else { return }
+            let clamped = min(max(bias, device.minExposureTargetBias), device.maxExposureTargetBias)
+            do {
+                try device.lockForConfiguration()
+                device.setExposureTargetBias(clamped, completionHandler: nil)
+                device.unlockForConfiguration()
+            } catch {
+                return
+            }
+        }
+    }
+
     func handleDidEnterBackground() {
         if isRecording {
             stopRecording()
@@ -132,6 +217,7 @@ final class CameraService: NSObject, ObservableObject {
                 self.configureFrontSessionIfNeeded()
                 guard !self.session.isRunning else { return }
                 self.session.startRunning()
+                self.applyExposureBiasIfReady()
             }
         case .notDetermined:
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
@@ -145,6 +231,18 @@ final class CameraService: NSObject, ObservableObject {
             }
         default:
             isFrontAuthorized = false
+        }
+    }
+
+    private func applyExposureBiasIfReady() {
+        guard let device = videoInput?.device else { return }
+        let clamped = min(max(desiredExposureBias, device.minExposureTargetBias), device.maxExposureTargetBias)
+        do {
+            try device.lockForConfiguration()
+            device.setExposureTargetBias(clamped, completionHandler: nil)
+            device.unlockForConfiguration()
+        } catch {
+            return
         }
     }
 
@@ -164,7 +262,6 @@ final class CameraService: NSObject, ObservableObject {
         session.beginConfiguration()
         session.sessionPreset = .high
 
-        // Remove any previous inputs
         if let existing = videoInput {
             session.removeInput(existing)
             videoInput = nil
@@ -236,9 +333,17 @@ final class CameraService: NSObject, ObservableObject {
 
     // MARK: - Capture Photo (Front Camera Only)
 
-    func captureSelfiePhoto(flash: FlashSetting) {
+    func captureSelfiePhoto(
+        flash: FlashSetting,
+        aspect: AspectSetting,
+        filter: CameraFilter,
+        style: PhotoStylePreset
+    ) {
         guard position == .front, isFrontAuthorized, !isCapturingPhoto else { return }
         isCapturingPhoto = true
+        pendingAspect = aspect
+        pendingFilter = filter
+        pendingStyle = style
 
         triggerShutterFlash()
 
@@ -331,10 +436,101 @@ final class CameraService: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Photos Library Helpers
+    // MARK: - Image Processing & Photos Library Helpers
 
-    private func savePhotoData(_ data: Data) {
-        if let image = UIImage(data: data) {
+    private func processCapturedPhoto(_ data: Data) -> Data {
+        let needsCrop = (pendingAspect != .fourThree)
+        let needsFilter = (pendingFilter != .original)
+        let needsStyle = (pendingStyle != .standard)
+        guard needsCrop || needsFilter || needsStyle else { return data }
+
+        guard var ciImage = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
+            return data
+        }
+
+        // Apply Photographic Style
+        switch pendingStyle {
+        case .standard:
+            break
+        case .richContrast:
+            ciImage = ciImage.applyingFilter("CIColorControls", parameters: [
+                kCIInputContrastKey: 1.22,
+                kCIInputBrightnessKey: -0.02
+            ])
+        case .vibrant:
+            ciImage = ciImage.applyingFilter("CIColorControls", parameters: [
+                kCIInputSaturationKey: 1.28
+            ])
+        case .warm:
+            ciImage = ciImage.applyingFilter("CITemperatureAndTint", parameters: [
+                "inputNeutral": CIVector(x: 6500, y: 0),
+                "inputTargetNeutral": CIVector(x: 5200, y: 0)
+            ])
+        case .cool:
+            ciImage = ciImage.applyingFilter("CITemperatureAndTint", parameters: [
+                "inputNeutral": CIVector(x: 6500, y: 0),
+                "inputTargetNeutral": CIVector(x: 7900, y: 0)
+            ])
+        }
+
+        // Apply Camera Filter
+        switch pendingFilter {
+        case .original:
+            break
+        case .vivid:
+            ciImage = ciImage.applyingFilter("CIColorControls", parameters: [
+                kCIInputSaturationKey: 1.38,
+                kCIInputContrastKey: 1.1
+            ])
+        case .dramatic:
+            ciImage = ciImage.applyingFilter("CIColorControls", parameters: [
+                kCIInputSaturationKey: 0.72,
+                kCIInputContrastKey: 1.28
+            ])
+        case .mono:
+            ciImage = ciImage.applyingFilter("CIPhotoEffectMono")
+        case .silvertone:
+            ciImage = ciImage.applyingFilter("CIPhotoEffectTonal")
+        case .noir:
+            ciImage = ciImage.applyingFilter("CIPhotoEffectNoir")
+        }
+
+        // Apply Aspect Ratio crop (centered)
+        if needsCrop {
+            let extent = ciImage.extent
+            let targetRatio = pendingAspect.ratio
+            let currentRatio = extent.width / max(extent.height, 1)
+            let cropRect: CGRect
+            if currentRatio > targetRatio {
+                let newWidth = extent.height * targetRatio
+                cropRect = CGRect(
+                    x: extent.origin.x + (extent.width - newWidth) / 2.0,
+                    y: extent.origin.y,
+                    width: newWidth,
+                    height: extent.height
+                )
+            } else {
+                let newHeight = extent.width / targetRatio
+                cropRect = CGRect(
+                    x: extent.origin.x,
+                    y: extent.origin.y + (extent.height - newHeight) / 2.0,
+                    width: extent.width,
+                    height: newHeight
+                )
+            }
+            ciImage = ciImage.cropped(to: cropRect)
+        }
+
+        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent),
+              let jpegData = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.92) else {
+            return data
+        }
+        return jpegData
+    }
+
+    private func savePhotoData(_ rawData: Data) {
+        let finalData = processCapturedPhoto(rawData)
+        if let image = UIImage(data: finalData) {
             DispatchQueue.main.async {
                 self.lastThumbnail = image
             }
@@ -344,7 +540,7 @@ final class CameraService: NSObject, ObservableObject {
             guard status == .authorized || status == .limited else { return }
             PHPhotoLibrary.shared().performChanges({
                 let request = PHAssetCreationRequest.forAsset()
-                request.addResource(with: .photo, data: data, options: nil)
+                request.addResource(with: .photo, data: finalData, options: nil)
             }, completionHandler: nil)
         }
     }
@@ -379,7 +575,7 @@ final class CameraService: NSObject, ObservableObject {
         }
     }
 
-    private func loadLatestLibraryThumbnailIfAuthorized() {
+    func loadLatestLibraryThumbnailIfAuthorized() {
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard status == .authorized || status == .limited else { return }
 
