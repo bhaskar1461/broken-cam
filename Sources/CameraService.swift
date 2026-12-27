@@ -55,6 +55,15 @@ enum PhotoStylePreset: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum PortraitLightingMode: String, CaseIterable, Identifiable {
+    case natural = "NATURAL LIGHT"
+    case studio = "STUDIO LIGHT"
+    case contour = "CONTOUR LIGHT"
+    case stage = "STAGE LIGHT"
+
+    var id: String { rawValue }
+}
+
 enum AspectSetting: String, CaseIterable {
     case fourThree = "4:3"
     case sixteenNine = "16:9"
@@ -96,6 +105,19 @@ enum ResolutionPreset: String, CaseIterable {
     }
 }
 
+enum VideoQualityPreset: String, CaseIterable {
+    case hd30 = "HD · 30"
+    case uhd30 = "4K · 30"
+    case uhd60 = "4K · 60"
+
+    var sessionPreset: AVCaptureSession.Preset {
+        switch self {
+        case .hd30: return .hd1920x1080
+        case .uhd30, .uhd60: return .hd4K3840x2160
+        }
+    }
+}
+
 final class CameraService: NSObject, ObservableObject {
     let session = AVCaptureSession()
 
@@ -106,6 +128,9 @@ final class CameraService: NSObject, ObservableObject {
     @Published private(set) var lastThumbnail: UIImage?
     @Published private(set) var flashPulse = false
 
+    weak var volumeSlider: UISlider?
+    var onVolumeShutter: (() -> Void)?
+
     private let sessionQueue = DispatchQueue(label: "com.brokencam.session")
     private let ciContext = CIContext()
     private let photoOutput = AVCapturePhotoOutput()
@@ -115,8 +140,17 @@ final class CameraService: NSObject, ObservableObject {
     private var audioInput: AVCaptureDeviceInput?
     private var isConfiguredForFront = false
     private var isCapturingPhoto = false
+    private var isTogglingCamera = false
     private var recordingTimer: Timer?
     private var activeTempVideoURL: URL?
+
+    // Volume shutter state (active only on front camera)
+    private var volumeObservation: NSKeyValueObservation?
+    private var savedVolume: Float = 0.5
+    private var didAdjustVolume = false
+    private var ignoreVolumeTarget: Float?
+    private var ignoreVolumeUntil: Date = .distantPast
+    private var lastVolumeShutterAt: Date = .distantPast
 
     // Stored for processing the next captured selfie photo
     private var pendingAspect: AspectSetting = .fourThree
@@ -163,7 +197,19 @@ final class CameraService: NSObject, ObservableObject {
         }
     }
 
+    func switchToPosition(_ target: AVCaptureDevice.Position) {
+        guard position != target else { return }
+        toggleCamera()
+    }
+
     func toggleCamera() {
+        // Debounce rapid Flip-button spam so AVCaptureSession never stalls
+        guard !isTogglingCamera else { return }
+        isTogglingCamera = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.isTogglingCamera = false
+        }
+
         if isRecording {
             stopRecording()
         }
@@ -173,7 +219,9 @@ final class CameraService: NSObject, ObservableObject {
 
         if nextPosition == .front {
             startFrontCameraIfPermitted()
+            startVolumeShutterObserver()
         } else {
+            stopVolumeShutterObserver()
             stopSession()
         }
     }
@@ -193,10 +241,23 @@ final class CameraService: NSObject, ObservableObject {
         }
     }
 
+    func applyVideoQuality(_ quality: VideoQualityPreset) {
+        sessionQueue.async { [weak self] in
+            guard let self, self.isConfiguredForFront else { return }
+            let desired = quality.sessionPreset
+            let fallback: AVCaptureSession.Preset = self.session.canSetSessionPreset(desired) ? desired : .high
+            guard self.session.sessionPreset != fallback else { return }
+            self.session.beginConfiguration()
+            self.session.sessionPreset = fallback
+            self.session.commitConfiguration()
+        }
+    }
+
     func handleDidEnterBackground() {
         if isRecording {
             stopRecording()
         }
+        stopVolumeShutterObserver()
         stopSession()
     }
 
@@ -204,8 +265,85 @@ final class CameraService: NSObject, ObservableObject {
         loadLatestLibraryThumbnailIfAuthorized()
         if position == .front {
             startFrontCameraIfPermitted()
+            startVolumeShutterObserver()
         }
     }
+
+    // MARK: - Volume Button Shutter (Selfie Camera)
+
+    private func startVolumeShutterObserver() {
+        guard volumeObservation == nil else { return }
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, options: [.mixWithOthers])
+            try session.setActive(true)
+        } catch {
+            // Best-effort only; ignore if audio session is busy with recording.
+        }
+
+        savedVolume = session.outputVolume
+        if volumeSlider != nil && (savedVolume <= 0.08 || savedVolume >= 0.92) {
+            didAdjustVolume = true
+            recenterVolume(to: 0.5)
+        }
+
+        volumeObservation = session.observe(\.outputVolume, options: [.old, .new]) { [weak self] _, change in
+            let oldVol = change.oldValue
+            let newVol = change.newValue
+            DispatchQueue.main.async {
+                self?.handleVolumeEvent(oldVol: oldVol, newVol: newVol)
+            }
+        }
+    }
+
+    private func stopVolumeShutterObserver() {
+        volumeObservation?.invalidate()
+        volumeObservation = nil
+        ignoreVolumeTarget = nil
+
+        if didAdjustVolume {
+            volumeSlider?.setValue(min(max(savedVolume, 0.0), 1.0), animated: false)
+            volumeSlider?.sendActions(for: .valueChanged)
+            didAdjustVolume = false
+        }
+    }
+
+    private func recenterVolume(to target: Float) {
+        ignoreVolumeTarget = target
+        ignoreVolumeUntil = Date().addingTimeInterval(0.7)
+        volumeSlider?.setValue(target, animated: false)
+        volumeSlider?.sendActions(for: .valueChanged)
+    }
+
+    private func handleVolumeEvent(oldVol: Float?, newVol: Float?) {
+        guard position == .front, isFrontAuthorized, let newVol else { return }
+        let now = Date()
+
+        if let target = ignoreVolumeTarget, now < ignoreVolumeUntil, abs(newVol - target) < 0.01 {
+            ignoreVolumeTarget = nil
+            return
+        }
+        if now >= ignoreVolumeUntil {
+            ignoreVolumeTarget = nil
+        }
+
+        if let oldVol, abs(newVol - oldVol) < 0.005 {
+            return
+        }
+
+        // Prevent rapid double-triggers
+        guard now.timeIntervalSince(lastVolumeShutterAt) > 0.25 else { return }
+        lastVolumeShutterAt = now
+
+        onVolumeShutter?()
+
+        if volumeSlider != nil && (newVol <= 0.08 || newVol >= 0.92) {
+            didAdjustVolume = true
+            recenterVolume(to: 0.5)
+        }
+    }
+
+    // MARK: - Capture Session Management
 
     func startFrontCameraIfPermitted() {
         let status = AVCaptureDevice.authorizationStatus(for: .video)
@@ -215,7 +353,7 @@ final class CameraService: NSObject, ObservableObject {
             sessionQueue.async { [weak self] in
                 guard let self else { return }
                 self.configureFrontSessionIfNeeded()
-                guard !self.session.isRunning else { return }
+                guard self.position == .front, !self.session.isRunning else { return }
                 self.session.startRunning()
                 self.applyExposureBiasIfReady()
             }
@@ -226,6 +364,7 @@ final class CameraService: NSObject, ObservableObject {
                     self.isFrontAuthorized = granted
                     if granted && self.position == .front {
                         self.startFrontCameraIfPermitted()
+                        self.startVolumeShutterObserver()
                     }
                 }
             }
@@ -448,7 +587,6 @@ final class CameraService: NSObject, ObservableObject {
             return data
         }
 
-        // Apply Photographic Style
         switch pendingStyle {
         case .standard:
             break
@@ -473,7 +611,6 @@ final class CameraService: NSObject, ObservableObject {
             ])
         }
 
-        // Apply Camera Filter
         switch pendingFilter {
         case .original:
             break
@@ -495,7 +632,6 @@ final class CameraService: NSObject, ObservableObject {
             ciImage = ciImage.applyingFilter("CIPhotoEffectNoir")
         }
 
-        // Apply Aspect Ratio crop (centered)
         if needsCrop {
             let extent = ciImage.extent
             let targetRatio = pendingAspect.ratio

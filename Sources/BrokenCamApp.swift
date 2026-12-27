@@ -1,14 +1,48 @@
 import AVFoundation
+import MediaPlayer
 import SwiftUI
 import UIKit
 
+final class ShortcutRouter: ObservableObject {
+    static let shared = ShortcutRouter()
+    @Published var pendingAction: String?
+}
+
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        configurationForConnecting connectingSceneSession: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        if let type = options.shortcutItem?.type {
+            ShortcutRouter.shared.pendingAction = type
+        }
+        let config = UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+        config.delegateClass = ShortcutSceneDelegate.self
+        return config
+    }
+}
+
+final class ShortcutSceneDelegate: NSObject, UIWindowSceneDelegate {
+    func windowScene(
+        _ windowScene: UIWindowScene,
+        performActionFor shortcutItem: UIApplicationShortcutItem,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        ShortcutRouter.shared.pendingAction = shortcutItem.type
+        completionHandler(true)
+    }
+}
+
 @main
 struct BrokenCamApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var camera = CameraService()
+    @StateObject private var router = ShortcutRouter.shared
 
     var body: some Scene {
         WindowGroup {
-            CameraMainView(camera: camera)
+            CameraMainView(camera: camera, router: router)
                 .preferredColorScheme(.dark)
                 .statusBarHidden(true)
                 .onAppear {
@@ -72,6 +106,7 @@ enum ControlsSubpanel: Equatable {
 
 struct CameraMainView: View {
     @ObservedObject var camera: CameraService
+    @ObservedObject var router: ShortcutRouter
 
     @State private var mode: CameraMode = .photo
     @State private var flash: FlashSetting = .auto
@@ -82,6 +117,8 @@ struct CameraMainView: View {
     @State private var exposureEV: Double = 0.0
     @State private var photoStyle: PhotoStylePreset = .standard
     @State private var activeFilter: CameraFilter = .original
+    @State private var portraitLighting: PortraitLightingMode = .natural
+    @State private var showLightingPicker = false
     @State private var depthEnabled = false
     @State private var apertureValue: Double = 2.8
     @State private var resolution: ResolutionPreset = .heif24
@@ -99,7 +136,6 @@ struct CameraMainView: View {
     private let backZoomOptions = [".5", "1×", "2"]
 
     @State private var videoQualityIndex = 0
-    private let videoQualities = ["HD · 30", "4K · 30", "4K · 60"]
 
     @State private var shutterPressed = false
     @State private var flipRotation: Double = 0
@@ -109,6 +145,7 @@ struct CameraMainView: View {
 
     @State private var panoArrowMovesRight = true
     @State private var panoActive = false
+    @State private var panoProgress: CGFloat = 0.0
 
     @State private var modeDragOffset: CGFloat = 0
     @State private var lastHoveredModeIndex: Int = 4
@@ -139,6 +176,13 @@ struct CameraMainView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
+            // Hidden MPVolumeView stays mounted so volume-button shutter never pops the system HUD
+            HiddenCameraVolumeView { slider in
+                camera.volumeSlider = slider
+            }
+            .frame(width: 1, height: 1)
+            .allowsHitTesting(false)
+
             VStack(spacing: 0) {
                 topStatusCluster
                     .padding(.top, 14)
@@ -159,11 +203,22 @@ struct CameraMainView: View {
                     .zIndex(20)
             }
         }
+        .onAppear {
+            camera.onVolumeShutter = {
+                handleShutterTap()
+            }
+            applyShortcutIfPending(router.pendingAction)
+        }
+        .onChange(of: router.pendingAction) { action in
+            applyShortcutIfPending(action)
+        }
         .onChange(of: mode) { newMode in
             if let idx = CameraMode.allCases.firstIndex(of: newMode) {
                 lastHoveredModeIndex = idx
             }
             panoActive = false
+            panoProgress = 0
+            showLightingPicker = false
             countdownTask?.cancel()
             countdownRemaining = 0
             if camera.isRecording {
@@ -173,6 +228,9 @@ struct CameraMainView: View {
                 withAnimation(.easeOut(duration: 0.18)) {
                     showApertureDial = false
                 }
+            }
+            if newMode == .video {
+                camera.applyVideoQuality(VideoQualityPreset.allCases[videoQualityIndex])
             }
         }
     }
@@ -198,10 +256,12 @@ struct CameraMainView: View {
                 HStack(spacing: 22) {
                     flashTopButton
                     Button {
-                        videoQualityIndex = (videoQualityIndex + 1) % videoQualities.count
+                        let all = VideoQualityPreset.allCases
+                        videoQualityIndex = (videoQualityIndex + 1) % all.count
+                        camera.applyVideoQuality(all[videoQualityIndex])
                         selectionHaptic.selectionChanged()
                     } label: {
-                        Text(videoQualities[videoQualityIndex])
+                        Text(VideoQualityPreset.allCases[videoQualityIndex].rawValue)
                             .font(.system(size: 12, weight: .bold))
                             .foregroundStyle(.white.opacity(0.95))
                             .padding(.horizontal, 10)
@@ -380,12 +440,38 @@ struct CameraMainView: View {
                 }
 
                 if let point = focusPoint {
-                    Rectangle()
-                        .stroke(Color.yellow, lineWidth: 1.5)
-                        .frame(width: 68, height: 68)
-                        .position(point)
-                        .allowsHitTesting(false)
-                        .transition(.scale(scale: 1.25).combined(with: .opacity))
+                    HStack(spacing: 8) {
+                        Rectangle()
+                            .stroke(Color.yellow, lineWidth: 1.5)
+                            .frame(width: 68, height: 68)
+
+                        VStack(spacing: 3) {
+                            Image(systemName: "sun.max.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.yellow)
+                            ZStack(alignment: .center) {
+                                Rectangle()
+                                    .fill(Color.yellow.opacity(0.45))
+                                    .frame(width: 1.5, height: 52)
+                                Circle()
+                                    .fill(Color.yellow)
+                                    .frame(width: 7, height: 7)
+                                    .offset(y: CGFloat(-exposureEV / 2.0) * 22.0)
+                            }
+                        }
+                        .frame(height: 68)
+                    }
+                    .position(x: min(max(point.x + 12, 46), targetWidth - 52), y: min(max(point.y, 44), frameHeight - 44))
+                    .gesture(
+                        DragGesture(minimumDistance: 2)
+                            .onChanged { value in
+                                let clamped = min(max(exposureEV - Double(value.translation.height / 90.0), -2.0), 2.0)
+                                camera.setExposureBias(Float(clamped))
+                                exposureEV = clamped
+                                extendFocusReticleTimer()
+                            }
+                    )
+                    .transition(.scale(scale: 1.18).combined(with: .opacity))
                 }
 
                 if countdownRemaining > 0 {
@@ -415,15 +501,50 @@ struct CameraMainView: View {
                         panoGuideOverlay
                             .padding(.bottom, 56)
                     } else if mode == .portrait {
-                        Text("NATURAL LIGHT")
-                            .font(.system(size: 11, weight: .bold))
-                            .tracking(0.8)
-                            .foregroundStyle(.yellow)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 5)
-                            .background(Color.black.opacity(0.5), in: Capsule())
-                            .overlay(Capsule().stroke(glassStroke, lineWidth: 0.8))
-                            .padding(.bottom, 8)
+                        VStack(spacing: 8) {
+                            if showLightingPicker {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        ForEach(PortraitLightingMode.allCases) { item in
+                                            let selected = (item == portraitLighting)
+                                            Button {
+                                                portraitLighting = item
+                                                selectionHaptic.selectionChanged()
+                                            } label: {
+                                                Text(item.rawValue)
+                                                    .font(.system(size: 10, weight: .bold))
+                                                    .tracking(0.5)
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 5)
+                                                    .foregroundStyle(selected ? .black : .white)
+                                                    .background(selected ? Color.yellow : Color.black.opacity(0.6), in: Capsule())
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                    .padding(.horizontal, 16)
+                                }
+                                .transition(.opacity.combined(with: .move(edge: .bottom)))
+                            }
+
+                            Button {
+                                selectionHaptic.selectionChanged()
+                                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                    showLightingPicker.toggle()
+                                }
+                            } label: {
+                                Text(portraitLighting.rawValue)
+                                    .font(.system(size: 11, weight: .bold))
+                                    .tracking(0.8)
+                                    .foregroundStyle(.yellow)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 5)
+                                    .background(Color.black.opacity(0.5), in: Capsule())
+                                    .overlay(Capsule().stroke(glassStroke, lineWidth: 0.8))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.bottom, 8)
                     }
 
                     if mode != .pano && !camera.isRecording {
@@ -521,25 +642,32 @@ struct CameraMainView: View {
 
     private var panoGuideOverlay: some View {
         VStack(spacing: 12) {
-            ZStack {
-                Rectangle()
-                    .fill(Color.black.opacity(0.45))
-                    .frame(height: 62)
+            GeometryReader { geo in
+                ZStack {
+                    Rectangle()
+                        .fill(Color.black.opacity(0.45))
+                        .frame(height: 62)
 
-                Rectangle()
-                    .fill(Color.yellow)
-                    .frame(height: 1.5)
+                    Rectangle()
+                        .fill(Color.yellow)
+                        .frame(height: 1.5)
 
-                HStack {
-                    if !panoArrowMovesRight { Spacer() }
-                    Image(systemName: panoArrowMovesRight ? "arrow.right" : "arrow.left")
-                        .font(.system(size: 22, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 16)
-                    if panoArrowMovesRight { Spacer() }
+                    HStack {
+                        if !panoArrowMovesRight { Spacer() }
+                        Image(systemName: panoArrowMovesRight ? "arrow.right" : "arrow.left")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .offset(x: panoArrowMovesRight
+                                    ? panoProgress * max(0, geo.size.width - 70)
+                                    : -panoProgress * max(0, geo.size.width - 70))
+                        if panoArrowMovesRight { Spacer() }
+                    }
                 }
             }
+            .frame(height: 62)
             .onTapGesture {
+                guard !panoActive else { return }
                 withAnimation(.easeInOut(duration: 0.2)) {
                     panoArrowMovesRight.toggle()
                 }
@@ -1135,7 +1263,7 @@ struct CameraMainView: View {
             .clipShape(Capsule())
             .contentShape(Capsule())
             .highPriorityGesture(
-                DragGesture(minimumDistance: 5)
+                DragGesture(minimumDistance: 12)
                     .onChanged { value in
                         modeDragOffset = value.translation.width
                         let targetCenter = activeOffset - value.translation.width
@@ -1197,6 +1325,23 @@ struct CameraMainView: View {
 
     // MARK: - Actions
 
+    private func applyShortcutIfPending(_ action: String?) {
+        guard let action else { return }
+        router.pendingAction = nil
+        switch action {
+        case "com.brokencam.selfie":
+            mode = .photo
+            camera.switchToPosition(.front)
+        case "com.brokencam.video":
+            mode = .video
+            camera.applyVideoQuality(VideoQualityPreset.allCases[videoQualityIndex])
+        case "com.brokencam.portrait":
+            mode = .portrait
+        default:
+            break
+        }
+    }
+
     private func openPhotosApp() {
         guard let url = URL(string: "photos-redirect://") else { return }
         UIApplication.shared.open(url)
@@ -1214,13 +1359,17 @@ struct CameraMainView: View {
     }
 
     private func triggerFocusReticle(at point: CGPoint) {
-        focusTask?.cancel()
         withAnimation(.spring(response: 0.22, dampingFraction: 0.72)) {
             focusPoint = point
         }
+        extendFocusReticleTimer()
+    }
+
+    private func extendFocusReticleTimer() {
+        focusTask?.cancel()
         focusTask = Task { @MainActor in
             do {
-                try await Task.sleep(for: .milliseconds(900))
+                try await Task.sleep(for: .milliseconds(1600))
             } catch {
                 return
             }
@@ -1231,17 +1380,31 @@ struct CameraMainView: View {
     }
 
     private func handleShutterTap() {
-        // Back camera intentionally remains completely dead / unresponsive.
-        guard camera.position == .front, camera.isFrontAuthorized else { return }
-
         shutterPressed = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
             shutterPressed = false
         }
 
+        // Back camera intentionally remains completely dead black & saves nothing,
+        // while the shutter button still physically depresses like a real phone.
+        guard camera.position == .front, camera.isFrontAuthorized else {
+            return
+        }
+
         if mode == .pano {
-            panoActive.toggle()
             impactHaptic.impactOccurred()
+            if panoActive {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    panoActive = false
+                    panoProgress = 0
+                }
+            } else {
+                panoActive = true
+                panoProgress = 0
+                withAnimation(.linear(duration: 6.0)) {
+                    panoProgress = 1.0
+                }
+            }
             return
         }
 
@@ -1325,5 +1488,65 @@ final class PreviewContainerView: UIView {
 
     var previewLayer: AVCaptureVideoPreviewLayer {
         layer as! AVCaptureVideoPreviewLayer
+    }
+}
+
+/// Invisible MPVolumeView kept in the view hierarchy so volume-button shutter hides the iOS HUD.
+struct HiddenCameraVolumeView: UIViewRepresentable {
+    let onSliderReady: (UISlider) -> Void
+
+    func makeUIView(context: Context) -> CameraVolumeContainerView {
+        let view = CameraVolumeContainerView()
+        view.onSliderReady = onSliderReady
+        return view
+    }
+
+    func updateUIView(_ uiView: CameraVolumeContainerView, context: Context) {
+        uiView.onSliderReady = onSliderReady
+        uiView.reportSliderIfNeeded()
+    }
+}
+
+final class CameraVolumeContainerView: MPVolumeView {
+    var onSliderReady: ((UISlider) -> Void)?
+    private weak var reportedSlider: UISlider?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        clipsToBounds = true
+        alpha = 0.01
+        isUserInteractionEnabled = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        reportSliderIfNeeded()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        reportSliderIfNeeded()
+    }
+
+    func reportSliderIfNeeded() {
+        guard reportedSlider == nil, let slider = findSlider(in: self) else { return }
+        reportedSlider = slider
+        let callback = onSliderReady
+        DispatchQueue.main.async {
+            callback?(slider)
+        }
+    }
+
+    private func findSlider(in view: UIView) -> UISlider? {
+        if let slider = view as? UISlider { return slider }
+        for subview in view.subviews {
+            if let found = findSlider(in: subview) { return found }
+        }
+        return nil
     }
 }

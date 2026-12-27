@@ -10,8 +10,8 @@ settings:
     SWIFT_VERSION: "5.9"
     IPHONEOS_DEPLOYMENT_TARGET: "16.0"
     TARGETED_DEVICE_FAMILY: "1"
-    MARKETING_VERSION: "1.4.0"
-    CURRENT_PROJECT_VERSION: "5"
+    MARKETING_VERSION: "1.5.0"
+    CURRENT_PROJECT_VERSION: "6"
     ENABLE_USER_SCRIPT_SANDBOXING: "YES"
 
 targets:
@@ -44,6 +44,16 @@ targets:
           - UIInterfaceOrientationPortrait
         UIUserInterfaceStyle: Dark
         UIViewControllerBasedStatusBarAppearance: true
+        UIApplicationShortcutItems:
+          - UIApplicationShortcutItemType: com.brokencam.selfie
+            UIApplicationShortcutItemTitle: Take Selfie
+            UIApplicationShortcutItemIconType: UIApplicationShortcutIconTypeCapturePhoto
+          - UIApplicationShortcutItemType: com.brokencam.video
+            UIApplicationShortcutItemTitle: Record Video
+            UIApplicationShortcutItemIconType: UIApplicationShortcutIconTypeCaptureVideo
+          - UIApplicationShortcutItemType: com.brokencam.portrait
+            UIApplicationShortcutItemTitle: Take Portrait
+            UIApplicationShortcutIconType: UIApplicationShortcutIconTypeFavorite
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.brokencam.app
