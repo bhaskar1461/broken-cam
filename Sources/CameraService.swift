@@ -3,6 +3,10 @@ import CoreImage
 import Foundation
 import Photos
 import UIKit
+import UniformTypeIdentifiers
+import Vision
+
+// MARK: - Shared Camera Enums
 
 enum FlashSetting: String, CaseIterable {
     case auto
@@ -110,13 +114,51 @@ enum VideoQualityPreset: String, CaseIterable {
     case uhd30 = "4K · 30"
     case uhd60 = "4K · 60"
 
-    var sessionPreset: AVCaptureSession.Preset {
+    var targetWidth: Int32 {
         switch self {
-        case .hd30: return .hd1920x1080
-        case .uhd30, .uhd60: return .hd4K3840x2160
+        case .hd30: return 1920
+        case .uhd30, .uhd60: return 3840
+        }
+    }
+
+    var targetHeight: Int32 {
+        switch self {
+        case .hd30: return 1080
+        case .uhd30, .uhd60: return 2160
+        }
+    }
+
+    var targetFPS: Double {
+        switch self {
+        case .hd30, .uhd30: return 30.0
+        case .uhd60: return 60.0
         }
     }
 }
+
+private enum SessionPipelineMode: Equatable {
+    case photo
+    case video
+    case sloMo
+}
+
+private struct CaptureRequestContext {
+    let aspect: AspectSetting
+    let filter: CameraFilter
+    let style: PhotoStylePreset
+    let resolution: ResolutionPreset
+    let isLivePhoto: Bool
+    let isRaw: Bool
+    let applyPortraitDepth: Bool
+    let aperture: Double
+    let lighting: PortraitLightingMode
+    var photoData: Data?
+    var liveMovieURL: URL?
+    var photoFinished = false
+    var movieFinished = false
+}
+
+// MARK: - CameraService
 
 final class CameraService: NSObject, ObservableObject {
     let session = AVCaptureSession()
@@ -128,23 +170,71 @@ final class CameraService: NSObject, ObservableObject {
     @Published private(set) var lastThumbnail: UIImage?
     @Published private(set) var flashPulse = false
 
+    // Real-time neural Portrait preview (front camera when Depth / Portrait / Cinematic active)
+    @Published private(set) var portraitPreviewImage: UIImage?
+
+    // Real Panorama stitching progress & preview strip
+    @Published private(set) var isPanoCapturing = false
+    @Published private(set) var panoProgress: CGFloat = 0.0
+    @Published private(set) var panoPreviewStrip: UIImage?
+
+    // Actual locked hardware video format badge (e.g. "4K · 60", "4K · 30", "HD · 60", "HD · 120")
+    @Published private(set) var activeVideoBadge: String = "HD · 30"
+    @Published private(set) var activeSloMoBadge: String = "HD · 120"
+    @Published private(set) var isRawSupported = false
+    @Published private(set) var isLivePhotoSupported = false
+
     weak var volumeSlider: UISlider?
     var onVolumeShutter: (() -> Void)?
 
     private let sessionQueue = DispatchQueue(label: "com.brokencam.session")
+    private let videoDataQueue = DispatchQueue(label: "com.brokencam.videodata", qos: .userInitiated)
     private let ciContext = CIContext()
+    private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
     private let photoOutput = AVCapturePhotoOutput()
     private let movieOutput = AVCaptureMovieFileOutput()
+    private let videoDataOutput = AVCaptureVideoDataOutput()
 
     private var videoInput: AVCaptureDeviceInput?
     private var audioInput: AVCaptureDeviceInput?
     private var isConfiguredForFront = false
+    private var currentPipelineMode: SessionPipelineMode = .photo
     private var isCapturingPhoto = false
     private var isTogglingCamera = false
     private var recordingTimer: Timer?
     private var activeTempVideoURL: URL?
 
-    // Volume shutter state (active only on front camera)
+    // Pending photo/live-photo requests keyed by AVCaptureResolvedPhotoSettings.uniqueID
+    private var pendingCaptures: [Int64: CaptureRequestContext] = [:]
+    private var activeCaptureConfig: CaptureRequestContext?
+
+    // Live Portrait / Video frame processing flags (accessed on videoDataQueue)
+    private var livePortraitEnabled = false
+    private var liveApertureValue: Double = 2.8
+    private var liveLightingMode: PortraitLightingMode = .natural
+    private var liveFilterPreset: CameraFilter = .original
+    private var liveStylePreset: PhotoStylePreset = .standard
+    private var lastPortraitFrameAt: CFTimeInterval = 0
+    private var personSegmentationRequest: VNGeneratePersonSegmentationRequest = {
+        let req = VNGeneratePersonSegmentationRequest()
+        req.qualityLevel = .balanced
+        req.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        return req
+    }()
+
+    // Real Panorama frame stitching state (accessed on videoDataQueue)
+    private var panoActiveInternal = false
+    private var panoMoveRight = true
+    private var panoReferenceImage: CIImage?
+    private var panoLastSampleAt: CFTimeInterval = 0
+    private var panoStrips: [CGImage] = []
+    private var panoAccumulatedShift: CGFloat = 0
+    private let panoTargetTotalShift: CGFloat = 1400
+    private var panoFilter: CameraFilter = .original
+    private var panoStyle: PhotoStylePreset = .standard
+
+    // Volume shutter state (active in foreground, hides system HUD)
     private var volumeObservation: NSKeyValueObservation?
     private var savedVolume: Float = 0.5
     private var didAdjustVolume = false
@@ -152,12 +242,9 @@ final class CameraService: NSObject, ObservableObject {
     private var ignoreVolumeUntil: Date = .distantPast
     private var lastVolumeShutterAt: Date = .distantPast
 
-    // Stored for processing the next captured selfie photo
-    private var pendingAspect: AspectSetting = .fourThree
-    private var pendingFilter: CameraFilter = .original
-    private var pendingStyle: PhotoStylePreset = .standard
+    // Persisted desired hardware config
     private var desiredExposureBias: Float = 0.0
-    private var desiredVideoPreset: AVCaptureSession.Preset = .hd1920x1080
+    private var desiredVideoQuality: VideoQualityPreset = .hd30
 
     var isBackCamera: Bool { position == .back }
 
@@ -165,8 +252,15 @@ final class CameraService: NSObject, ObservableObject {
         super.init()
         let status = AVCaptureDevice.authorizationStatus(for: .video)
         isFrontAuthorized = (status == .authorized)
+        videoDataOutput.alwaysDiscardsLateVideoFrames = true
+        videoDataOutput.videoSettings = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ]
+        videoDataOutput.setSampleBufferDelegate(self, queue: videoDataQueue)
         loadLatestLibraryThumbnailIfAuthorized()
     }
+
+    // MARK: - Permissions
 
     func requestCameraPermissionOnLaunch() {
         let status = AVCaptureDevice.authorizationStatus(for: .video)
@@ -198,6 +292,43 @@ final class CameraService: NSObject, ObservableObject {
         }
     }
 
+    // MARK: - Live Portrait & Mode Sync
+
+    func updateLivePortraitSettings(
+        enabled: Bool,
+        aperture: Double,
+        lighting: PortraitLightingMode,
+        filter: CameraFilter,
+        style: PhotoStylePreset
+    ) {
+        videoDataQueue.async { [weak self] in
+            guard let self else { return }
+            self.livePortraitEnabled = enabled
+            self.liveApertureValue = aperture
+            self.liveLightingMode = lighting
+            self.liveFilterPreset = filter
+            self.liveStylePreset = style
+            if !enabled {
+                DispatchQueue.main.async {
+                    self.portraitPreviewImage = nil
+                }
+            }
+        }
+    }
+
+    func setPipelineMode(isVideoStyle: Bool, isSloMo: Bool) {
+        let target: SessionPipelineMode = isSloMo ? .sloMo : (isVideoStyle ? .video : .photo)
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            let changed = (self.currentPipelineMode != target)
+            self.currentPipelineMode = target
+            guard self.isConfiguredForFront, changed else { return }
+            self.applyPipelineOutputsAndFormat()
+        }
+    }
+
+    // MARK: - Camera Switching (Rear Stays Pure Black & Dead)
+
     @discardableResult
     func switchToPosition(_ target: AVCaptureDevice.Position) -> Bool {
         guard position != target else { return false }
@@ -206,7 +337,6 @@ final class CameraService: NSObject, ObservableObject {
 
     @discardableResult
     func toggleCamera() -> Bool {
-        // Debounce rapid Flip-button spam so AVCaptureSession never stalls
         guard !isTogglingCamera else { return false }
         isTogglingCamera = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
@@ -216,6 +346,9 @@ final class CameraService: NSObject, ObservableObject {
         if isRecording {
             stopRecording()
         }
+        if isPanoCapturing {
+            cancelPanoCapture()
+        }
 
         let nextPosition: AVCaptureDevice.Position = (position == .back) ? .front : .back
         position = nextPosition
@@ -223,6 +356,7 @@ final class CameraService: NSObject, ObservableObject {
         if nextPosition == .front {
             startFrontCameraIfPermitted()
         } else {
+            portraitPreviewImage = nil
             stopSession()
         }
         return true
@@ -244,22 +378,20 @@ final class CameraService: NSObject, ObservableObject {
     }
 
     func applyVideoQuality(_ quality: VideoQualityPreset) {
-        let desired = quality.sessionPreset
         sessionQueue.async { [weak self] in
             guard let self else { return }
-            self.desiredVideoPreset = desired
-            guard self.isConfiguredForFront else { return }
-            let fallback: AVCaptureSession.Preset = self.session.canSetSessionPreset(desired) ? desired : .high
-            guard self.session.sessionPreset != fallback else { return }
-            self.session.beginConfiguration()
-            self.session.sessionPreset = fallback
-            self.session.commitConfiguration()
+            self.desiredVideoQuality = quality
+            guard self.isConfiguredForFront, self.currentPipelineMode == .video else { return }
+            self.lockBestVideoFormat(for: quality)
         }
     }
 
     func handleDidEnterBackground() {
         if isRecording {
             stopRecording()
+        }
+        if isPanoCapturing {
+            cancelPanoCapture()
         }
         stopVolumeShutterObserver()
         stopSession()
@@ -273,29 +405,29 @@ final class CameraService: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Volume Button Shutter (Active in Foreground, Suppresses HUD)
+    // MARK: - Volume Button Shutter
 
     func startVolumeShutterObserver() {
         guard volumeObservation == nil else { return }
-        let session = AVAudioSession.sharedInstance()
+        let audioSession = AVAudioSession.sharedInstance()
         do {
             if audioInput != nil {
-                try session.setCategory(.playAndRecord, options: [.mixWithOthers, .defaultToSpeaker])
+                try audioSession.setCategory(.playAndRecord, options: [.mixWithOthers, .defaultToSpeaker])
             } else {
-                try session.setCategory(.playback, options: [.mixWithOthers])
+                try audioSession.setCategory(.playback, options: [.mixWithOthers])
             }
-            try session.setActive(true)
+            try audioSession.setActive(true)
         } catch {
-            // Best-effort only; ignore if audio session is busy.
+            // Best effort only.
         }
 
-        savedVolume = session.outputVolume
+        savedVolume = audioSession.outputVolume
         if volumeSlider != nil && (savedVolume <= 0.08 || savedVolume >= 0.92) {
             didAdjustVolume = true
             recenterVolume(to: 0.5)
         }
 
-        volumeObservation = session.observe(\.outputVolume, options: [.old, .new]) { [weak self] _, change in
+        volumeObservation = audioSession.observe(\.outputVolume, options: [.old, .new]) { [weak self] _, change in
             let oldVol = change.oldValue
             let newVol = change.newValue
             DispatchQueue.main.async {
@@ -339,7 +471,6 @@ final class CameraService: NSObject, ObservableObject {
             return
         }
 
-        // Prevent rapid double-triggers
         guard now.timeIntervalSince(lastVolumeShutterAt) > 0.25 else { return }
         lastVolumeShutterAt = now
 
@@ -351,7 +482,7 @@ final class CameraService: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Capture Session Management
+    // MARK: - Capture Session Configuration
 
     func startFrontCameraIfPermitted() {
         let status = AVCaptureDevice.authorizationStatus(for: .video)
@@ -372,24 +503,11 @@ final class CameraService: NSObject, ObservableObject {
                     self.isFrontAuthorized = granted
                     if granted && self.position == .front {
                         self.startFrontCameraIfPermitted()
-                        self.startVolumeShutterObserver()
                     }
                 }
             }
         default:
             isFrontAuthorized = false
-        }
-    }
-
-    private func applyExposureBiasIfReady() {
-        guard let device = videoInput?.device else { return }
-        let clamped = min(max(desiredExposureBias, device.minExposureTargetBias), device.maxExposureTargetBias)
-        do {
-            try device.lockForConfiguration()
-            device.setExposureTargetBias(clamped, completionHandler: nil)
-            device.unlockForConfiguration()
-        } catch {
-            return
         }
     }
 
@@ -402,12 +520,11 @@ final class CameraService: NSObject, ObservableObject {
 
     private func configureFrontSessionIfNeeded() {
         if isConfiguredForFront {
-            attachAudioInputIfAuthorized()
+            applyPipelineOutputsAndFormat()
             return
         }
 
         session.beginConfiguration()
-        session.sessionPreset = session.canSetSessionPreset(desiredVideoPreset) ? desiredVideoPreset : .high
 
         if let existing = videoInput {
             session.removeInput(existing)
@@ -427,48 +544,233 @@ final class CameraService: NSObject, ObservableObject {
         if !session.outputs.contains(photoOutput), session.canAddOutput(photoOutput) {
             session.addOutput(photoOutput)
         }
-        if !session.outputs.contains(movieOutput), session.canAddOutput(movieOutput) {
-            session.addOutput(movieOutput)
-        }
 
-        attachAudioInputIfAuthorized()
+        isConfiguredForFront = true
+        session.commitConfiguration()
 
-        if let connection = movieOutput.connection(with: .video) {
-            applyPortraitOrientation(to: connection)
-            if connection.isVideoMirroringSupported {
-                connection.isVideoMirrored = true
+        applyPipelineOutputsAndFormat()
+    }
+
+    /// Dynamically swaps outputs so Live Photos + VideoDataOutput (Portrait/Pano) run in Photo modes
+    /// and MovieFileOutput + native 4K60/Slo-Mo formats run in Video modes.
+    private func applyPipelineOutputsAndFormat() {
+        session.beginConfiguration()
+
+        switch currentPipelineMode {
+        case .photo:
+            if session.outputs.contains(movieOutput) {
+                session.removeOutput(movieOutput)
             }
-        }
-        if let connection = photoOutput.connection(with: .video) {
-            applyPortraitOrientation(to: connection)
-            if connection.isVideoMirroringSupported {
-                connection.isVideoMirrored = true
+            if !session.outputs.contains(videoDataOutput), session.canAddOutput(videoDataOutput) {
+                session.addOutput(videoDataOutput)
             }
+            if session.canSetSessionPreset(.photo) {
+                session.sessionPreset = .photo
+            } else if session.canSetSessionPreset(.high) {
+                session.sessionPreset = .high
+            }
+            if photoOutput.isLivePhotoCaptureSupported {
+                photoOutput.isLivePhotoCaptureEnabled = true
+            }
+            updatePhotoMaxDimensions(targetMegapixels: 24)
+            configureMirroring(on: photoOutput.connection(with: .video))
+            configureMirroring(on: videoDataOutput.connection(with: .video))
+
+        case .video:
+            if photoOutput.isLivePhotoCaptureEnabled {
+                photoOutput.isLivePhotoCaptureEnabled = false
+            }
+            if session.outputs.contains(videoDataOutput) {
+                session.removeOutput(videoDataOutput)
+            }
+            if !session.outputs.contains(movieOutput), session.canAddOutput(movieOutput) {
+                session.addOutput(movieOutput)
+            }
+            if session.canSetSessionPreset(.inputPriority) {
+                session.sessionPreset = .inputPriority
+            }
+            attachAudioInputIfAuthorized(alreadyInConfig: true)
+            session.commitConfiguration()
+            lockBestVideoFormat(for: desiredVideoQuality)
+            publishCapabilities()
+            DispatchQueue.main.async {
+                self.portraitPreviewImage = nil
+            }
+            return
+
+        case .sloMo:
+            if photoOutput.isLivePhotoCaptureEnabled {
+                photoOutput.isLivePhotoCaptureEnabled = false
+            }
+            if session.outputs.contains(videoDataOutput) {
+                session.removeOutput(videoDataOutput)
+            }
+            if !session.outputs.contains(movieOutput), session.canAddOutput(movieOutput) {
+                session.addOutput(movieOutput)
+            }
+            if session.canSetSessionPreset(.inputPriority) {
+                session.sessionPreset = .inputPriority
+            }
+            attachAudioInputIfAuthorized(alreadyInConfig: true)
+            session.commitConfiguration()
+            lockBestSloMoFormat()
+            publishCapabilities()
+            DispatchQueue.main.async {
+                self.portraitPreviewImage = nil
+            }
+            return
         }
 
         session.commitConfiguration()
-        isConfiguredForFront = true
+        publishCapabilities()
     }
 
-    private func attachAudioInputIfAuthorized() {
+    private func publishCapabilities() {
+        let liveSupported = photoOutput.isLivePhotoCaptureSupported && photoOutput.isLivePhotoCaptureEnabled
+        let rawSupported = !photoOutput.availableRawPhotoPixelFormatTypes.isEmpty
+        DispatchQueue.main.async {
+            self.isLivePhotoSupported = liveSupported
+            self.isRawSupported = rawSupported
+        }
+    }
+
+    private func updatePhotoMaxDimensions(targetMegapixels: Int) {
+        guard let device = videoInput?.device else { return }
+        let supported = device.activeFormat.supportedMaxPhotoDimensions
+        guard !supported.isEmpty else { return }
+
+        let targetPixels = Int64(targetMegapixels) * 1_000_000
+        let sorted = supported.sorted { Int64($0.width) * Int64($0.height) < Int64($1.width) * Int64($1.height) }
+
+        let chosen: CMVideoDimensions
+        if targetMegapixels >= 24 {
+            chosen = sorted.last!
+        } else {
+            chosen = sorted.last(where: { Int64($0.width) * Int64($0.height) <= targetPixels + 1_500_000 }) ?? sorted.last!
+        }
+        photoOutput.maxPhotoDimensions = chosen
+    }
+
+    private func lockBestVideoFormat(for quality: VideoQualityPreset) {
+        guard let device = videoInput?.device else { return }
+        let formats = device.formats
+
+        func formatSupports(_ f: AVCaptureDevice.Format, w: Int32, h: Int32, fps: Double) -> Bool {
+            let dims = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+            guard dims.width == w && dims.height == h else { return false }
+            return f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= fps - 0.5 }
+        }
+
+        let targetW = quality.targetWidth
+        let targetH = quality.targetHeight
+        let targetFPS = quality.targetFPS
+
+        let candidates: [(Int32, Int32, Double)] = [
+            (targetW, targetH, targetFPS),
+            (targetW, targetH, 30.0),
+            (1920, 1080, targetFPS),
+            (1920, 1080, 30.0)
+        ]
+
+        var chosenFormat: AVCaptureDevice.Format?
+        var chosenFPS: Double = 30.0
+        var chosenBadge = "HD · 30"
+
+        for (w, h, fps) in candidates {
+            if let match = formats.first(where: { formatSupports($0, w: w, h: h, fps: fps) }) {
+                chosenFormat = match
+                chosenFPS = fps
+                chosenBadge = (w >= 3840 ? "4K" : "HD") + " · " + String(Int(fps))
+                break
+            }
+        }
+
+        guard let format = chosenFormat else {
+            if session.canSetSessionPreset(.high) {
+                session.beginConfiguration()
+                session.sessionPreset = .high
+                session.commitConfiguration()
+            }
+            configureMirroring(on: movieOutput.connection(with: .video))
+            DispatchQueue.main.async { self.activeVideoBadge = "HD · 30" }
+            return
+        }
+
+        do {
+            try device.lockForConfiguration()
+            device.activeFormat = format
+            let duration = CMTime(value: 1, timescale: CMTimeScale(chosenFPS))
+            device.activeVideoMinFrameDuration = duration
+            device.activeVideoMaxFrameDuration = duration
+            device.unlockForConfiguration()
+        } catch {
+            // Fall back to existing format cleanly.
+        }
+
+        configureMirroring(on: movieOutput.connection(with: .video))
+        DispatchQueue.main.async {
+            self.activeVideoBadge = chosenBadge
+        }
+    }
+
+    private func lockBestSloMoFormat() {
+        guard let device = videoInput?.device else { return }
+        let targetFPSCandidates: [Double] = [240.0, 120.0, 60.0]
+        var bestFormat: AVCaptureDevice.Format?
+        var bestFPS: Double = 30.0
+
+        for fps in targetFPSCandidates {
+            if let match = device.formats.first(where: { format in
+                let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+                return dims.height >= 720 && format.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= fps - 0.5 }
+            }) {
+                bestFormat = match
+                bestFPS = fps
+                break
+            }
+        }
+
+        guard let format = bestFormat else {
+            configureMirroring(on: movieOutput.connection(with: .video))
+            return
+        }
+
+        do {
+            try device.lockForConfiguration()
+            device.activeFormat = format
+            let duration = CMTime(value: 1, timescale: CMTimeScale(bestFPS))
+            device.activeVideoMinFrameDuration = duration
+            device.activeVideoMaxFrameDuration = duration
+            device.unlockForConfiguration()
+        } catch {
+            return
+        }
+
+        configureMirroring(on: movieOutput.connection(with: .video))
+        DispatchQueue.main.async {
+            self.activeSloMoBadge = "HD · \(Int(bestFPS))"
+        }
+    }
+
+    private func attachAudioInputIfAuthorized(alreadyInConfig: Bool = false) {
         guard audioInput == nil,
               AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
               let mic = AVCaptureDevice.default(for: .audio),
               let micInput = try? AVCaptureDeviceInput(device: mic),
               session.canAddInput(micInput) else { return }
 
-        let shouldCommit = !isConfiguredForFront
-        if !shouldCommit {
+        if !alreadyInConfig {
             session.beginConfiguration()
         }
         session.addInput(micInput)
         audioInput = micInput
-        if !shouldCommit {
+        if !alreadyInConfig {
             session.commitConfiguration()
         }
     }
 
-    private func applyPortraitOrientation(to connection: AVCaptureConnection) {
+    private func configureMirroring(on connection: AVCaptureConnection?) {
+        guard let connection else { return }
         if #available(iOS 17.0, *) {
             if connection.isVideoRotationAngleSupported(90) {
                 connection.videoRotationAngle = 90
@@ -476,21 +778,38 @@ final class CameraService: NSObject, ObservableObject {
         } else if connection.isVideoOrientationSupported {
             connection.videoOrientation = .portrait
         }
+        if connection.isVideoMirroringSupported {
+            connection.isVideoMirrored = true
+        }
     }
 
-    // MARK: - Capture Photo (Front Camera Only)
+    private func applyExposureBiasIfReady() {
+        guard let device = videoInput?.device else { return }
+        let clamped = min(max(desiredExposureBias, device.minExposureTargetBias), device.maxExposureTargetBias)
+        do {
+            try device.lockForConfiguration()
+            device.setExposureTargetBias(clamped, completionHandler: nil)
+            device.unlockForConfiguration()
+        } catch {
+            return
+        }
+    }
+
+    // MARK: - Capture Photo (Live Photo / HEIF 24 & 12 / JPEG / RAW DNG / Portrait Depth)
 
     func captureSelfiePhoto(
         flash: FlashSetting,
         aspect: AspectSetting,
         filter: CameraFilter,
-        style: PhotoStylePreset
+        style: PhotoStylePreset,
+        resolution: ResolutionPreset,
+        liveEnabled: Bool,
+        applyPortraitDepth: Bool,
+        aperture: Double,
+        lighting: PortraitLightingMode
     ) {
         guard position == .front, isFrontAuthorized, !isCapturingPhoto else { return }
         isCapturingPhoto = true
-        pendingAspect = aspect
-        pendingFilter = filter
-        pendingStyle = style
 
         triggerShutterFlash()
 
@@ -502,10 +821,69 @@ final class CameraService: NSObject, ObservableObject {
                 return
             }
 
-            let settings = AVCapturePhotoSettings()
+            // Ensure we're in photo pipeline (with live/videoData output)
+            if self.currentPipelineMode != .photo {
+                self.currentPipelineMode = .photo
+                self.applyPipelineOutputsAndFormat()
+            }
+
+            // Update max photo dimensions for HEIF 24 vs 12
+            let targetMP = (resolution == .heif24) ? 24 : 12
+            self.updatePhotoMaxDimensions(targetMegapixels: targetMP)
+
+            let availableRaw = self.photoOutput.availableRawPhotoPixelFormatTypes.first
+            let wantRaw = (resolution == .raw12) && (availableRaw != nil)
+
+            let settings: AVCapturePhotoSettings
+            if wantRaw, let rawType = availableRaw {
+                settings = AVCapturePhotoSettings(rawPixelFormatType: rawType)
+            } else if (resolution == .heif24 || resolution == .heif12),
+                      self.photoOutput.availablePhotoCodecTypes.contains(.hevc) {
+                settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
+            } else if self.photoOutput.availablePhotoCodecTypes.contains(.jpeg) {
+                settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
+            } else {
+                settings = AVCapturePhotoSettings()
+            }
+
+            let supportedMax = self.photoOutput.maxPhotoDimensions
+            if supportedMax.width > 0 && supportedMax.height > 0 {
+                settings.maxPhotoDimensions = supportedMax
+            }
+
             if self.photoOutput.supportedFlashModes.contains(flash.avFlashMode) {
                 settings.flashMode = flash.avFlashMode
             }
+
+            // Live Photo cannot be combined with RAW or suspended state
+            let canShootLive = liveEnabled
+                && !wantRaw
+                && !applyPortraitDepth
+                && self.photoOutput.isLivePhotoCaptureEnabled
+                && !self.photoOutput.isLivePhotoCaptureSuspended
+
+            var liveURL: URL?
+            if canShootLive {
+                let url = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("live-\(UUID().uuidString).mov")
+                settings.livePhotoMovieFileURL = url
+                liveURL = url
+            }
+
+            self.activeCaptureConfig = CaptureRequestContext(
+                aspect: aspect,
+                filter: filter,
+                style: style,
+                resolution: resolution,
+                isLivePhoto: canShootLive,
+                isRaw: wantRaw,
+                applyPortraitDepth: applyPortraitDepth,
+                aperture: aperture,
+                lighting: lighting,
+                photoData: nil,
+                liveMovieURL: liveURL
+            )
+
             self.photoOutput.capturePhoto(with: settings, delegate: self)
         }
     }
@@ -519,7 +897,7 @@ final class CameraService: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Record Video (Front Camera Only)
+    // MARK: - Record Video (Real 4K/HD/Slo-Mo Front Video)
 
     func toggleSelfieRecording() {
         guard position == .front, isFrontAuthorized else { return }
@@ -541,17 +919,17 @@ final class CameraService: NSObject, ObservableObject {
         sessionQueue.async { [weak self] in
             guard let self,
                   self.position == .front,
-                  self.session.isRunning,
-                  !self.movieOutput.isRecording else { return }
+                  self.session.isRunning else { return }
+
+            if self.currentPipelineMode == .photo {
+                self.currentPipelineMode = .video
+                self.applyPipelineOutputsAndFormat()
+            }
+
+            guard !self.movieOutput.isRecording else { return }
 
             self.attachAudioInputIfAuthorized()
-
-            if let connection = self.movieOutput.connection(with: .video) {
-                self.applyPortraitOrientation(to: connection)
-                if connection.isVideoMirroringSupported {
-                    connection.isVideoMirrored = true
-                }
-            }
+            self.configureMirroring(on: self.movieOutput.connection(with: .video))
 
             let url = FileManager.default.temporaryDirectory
                 .appendingPathComponent("selfie-\(UUID().uuidString).mov")
@@ -583,19 +961,209 @@ final class CameraService: NSObject, ObservableObject {
         }
     }
 
-    // MARK: - Image Processing & Photos Library Helpers
+    // MARK: - Real Panorama Capture & Stitching (Front Camera)
 
-    private func processCapturedPhoto(_ data: Data) -> Data {
-        let needsCrop = (pendingAspect != .fourThree)
-        let needsFilter = (pendingFilter != .original)
-        let needsStyle = (pendingStyle != .standard)
-        guard needsCrop || needsFilter || needsStyle else { return data }
+    func togglePanoCapture(moveRight: Bool, filter: CameraFilter, style: PhotoStylePreset) {
+        guard position == .front, isFrontAuthorized else { return }
+        if isPanoCapturing {
+            finishPanoCapture()
+        } else {
+            startPanoCapture(moveRight: moveRight, filter: filter, style: style)
+        }
+    }
 
-        guard var ciImage = CIImage(data: data, options: [.applyOrientationProperty: true]) else {
-            return data
+    private func startPanoCapture(moveRight: Bool, filter: CameraFilter, style: PhotoStylePreset) {
+        videoDataQueue.async { [weak self] in
+            guard let self else { return }
+            self.panoStrips.removeAll()
+            self.panoReferenceImage = nil
+            self.panoAccumulatedShift = 0
+            self.panoLastSampleAt = 0
+            self.panoMoveRight = moveRight
+            self.panoFilter = filter
+            self.panoStyle = style
+            self.panoActiveInternal = true
+            DispatchQueue.main.async {
+                self.isPanoCapturing = true
+                self.panoProgress = 0
+                self.panoPreviewStrip = nil
+            }
+        }
+    }
+
+    func cancelPanoCapture() {
+        videoDataQueue.async { [weak self] in
+            guard let self else { return }
+            self.panoActiveInternal = false
+            self.panoStrips.removeAll()
+            self.panoReferenceImage = nil
+            self.panoAccumulatedShift = 0
+            DispatchQueue.main.async {
+                self.isPanoCapturing = false
+                self.panoProgress = 0
+                self.panoPreviewStrip = nil
+            }
+        }
+    }
+
+    private func finishPanoCapture() {
+        videoDataQueue.async { [weak self] in
+            guard let self else { return }
+            self.panoActiveInternal = false
+            let strips = self.panoStrips
+            let filter = self.panoFilter
+            let style = self.panoStyle
+            let moveRight = self.panoMoveRight
+            self.panoStrips.removeAll()
+            self.panoReferenceImage = nil
+            self.panoAccumulatedShift = 0
+
+            DispatchQueue.main.async {
+                self.isPanoCapturing = false
+                self.panoProgress = 0
+                self.panoPreviewStrip = nil
+            }
+
+            guard let stitched = self.stitchPanorama(strips: strips, moveRight: moveRight, filter: filter, style: style) else {
+                return
+            }
+
+            DispatchQueue.main.async {
+                self.lastThumbnail = stitched
+            }
+
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                guard status == .authorized || status == .limited else { return }
+                PHPhotoLibrary.shared().performChanges({
+                    PHAssetChangeRequest.creationRequestForAsset(from: stitched)
+                }, completionHandler: nil)
+            }
+        }
+    }
+
+    private func processPanoFrame(_ ciImage: CIImage) {
+        let now = CACurrentMediaTime()
+        guard now - panoLastSampleAt >= 0.08 else { return }
+        panoLastSampleAt = now
+
+        // Downscale frame for fast, smooth Panorama stitching
+        let targetHeight: CGFloat = 640
+        let scale = targetHeight / max(ciImage.extent.height, 1)
+        let scaled = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let extent = scaled.extent
+
+        guard let prev = panoReferenceImage else {
+            panoReferenceImage = scaled
+            // Grab initial center-edge strip
+            let initialWidth = min(extent.width * 0.4, 200)
+            let cropRect = CGRect(
+                x: panoMoveRight ? extent.minX : extent.maxX - initialWidth,
+                y: extent.minY,
+                width: initialWidth,
+                height: extent.height
+            )
+            if let cg = ciContext.createCGImage(scaled, from: cropRect) {
+                panoStrips.append(cg)
+                updateLivePanoPreviewStrip()
+            }
+            return
         }
 
-        switch pendingStyle {
+        // Measure real horizontal pan displacement with Vision
+        let request = VNTranslationalImageRegistrationRequest(targetedCIImage: prev, options: [:])
+        let handler = VNImageRequestHandler(ciImage: scaled, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            return
+        }
+
+        guard let obs = request.results?.first as? VNImageTranslationAlignmentObservation else { return }
+        let dx = abs(obs.alignmentTransform.tx)
+        guard dx >= 20 else { return }
+
+        let sliceWidth = min(max(dx, 24), extent.width * 0.45)
+        let sliceX = panoMoveRight ? (extent.maxX - sliceWidth) : extent.minX
+        let cropRect = CGRect(x: sliceX, y: extent.minY, width: sliceWidth, height: extent.height)
+
+        if let cg = ciContext.createCGImage(scaled, from: cropRect) {
+            panoStrips.append(cg)
+            panoReferenceImage = scaled
+            panoAccumulatedShift += sliceWidth
+
+            let progress = min(1.0, panoAccumulatedShift / panoTargetTotalShift)
+            DispatchQueue.main.async {
+                self.panoProgress = progress
+            }
+            updateLivePanoPreviewStrip()
+
+            if panoAccumulatedShift >= panoTargetTotalShift {
+                finishPanoCapture()
+            }
+        }
+    }
+
+    private func updateLivePanoPreviewStrip() {
+        let preview = stitchPanorama(strips: panoStrips, moveRight: panoMoveRight, filter: panoFilter, style: panoStyle, maxHeight: 120)
+        DispatchQueue.main.async {
+            self.panoPreviewStrip = preview
+        }
+    }
+
+    private func stitchPanorama(
+        strips: [CGImage],
+        moveRight: Bool,
+        filter: CameraFilter,
+        style: PhotoStylePreset,
+        maxHeight: CGFloat? = nil
+    ) -> UIImage? {
+        guard !strips.isEmpty else { return nil }
+        let ordered = moveRight ? strips : strips.reversed()
+        let totalWidth = ordered.reduce(0) { $0 + $1.width }
+        let height = ordered[0].height
+        guard totalWidth > 0 && height > 0 else { return nil }
+
+        let scale: CGFloat
+        if let maxHeight {
+            scale = min(1.0, maxHeight / CGFloat(height))
+        } else {
+            scale = 1.0
+        }
+
+        let outW = max(1, Int(CGFloat(totalWidth) * scale))
+        let outH = max(1, Int(CGFloat(height) * scale))
+
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: outW, height: outH))
+        let rawUIImage = renderer.image { _ in
+            var x: CGFloat = 0
+            for strip in ordered {
+                let w = CGFloat(strip.width) * scale
+                let rect = CGRect(x: x, y: 0, width: w + 1, height: CGFloat(outH))
+                UIImage(cgImage: strip).draw(in: rect)
+                x += w
+            }
+        }
+
+        if maxHeight != nil || (filter == .original && style == .standard) {
+            return rawUIImage
+        }
+
+        guard let ci = CIImage(image: rawUIImage) else { return rawUIImage }
+        let styled = applyStyleAndFilter(to: ci, style: style, filter: filter)
+        guard let cg = ciContext.createCGImage(styled, from: styled.extent) else { return rawUIImage }
+        return UIImage(cgImage: cg)
+    }
+
+    // MARK: - CoreImage Portrait Blur, Styles, Filters, Crop & Encoding
+
+    private func applyStyleAndFilter(
+        to image: CIImage,
+        style: PhotoStylePreset,
+        filter: CameraFilter
+    ) -> CIImage {
+        var ciImage = image
+
+        switch style {
         case .standard:
             break
         case .richContrast:
@@ -619,7 +1187,7 @@ final class CameraService: NSObject, ObservableObject {
             ])
         }
 
-        switch pendingFilter {
+        switch filter {
         case .original:
             break
         case .vivid:
@@ -640,9 +1208,110 @@ final class CameraService: NSObject, ObservableObject {
             ciImage = ciImage.applyingFilter("CIPhotoEffectNoir")
         }
 
+        return ciImage
+    }
+
+    private func applyPortraitDepthBlur(
+        to image: CIImage,
+        aperture: Double,
+        lighting: PortraitLightingMode,
+        accurate: Bool
+    ) -> CIImage {
+        let req = accurate ? VNGeneratePersonSegmentationRequest() : personSegmentationRequest
+        if accurate {
+            req.qualityLevel = .accurate
+            req.outputPixelFormat = kCVPixelFormatType_OneComponent8
+        }
+
+        let handler = VNImageRequestHandler(ciImage: image, options: [:])
+        do {
+            try handler.perform([req])
+        } catch {
+            return image
+        }
+
+        guard let maskBuffer = req.results?.first?.pixelBuffer else { return image }
+        let rawMask = CIImage(cvPixelBuffer: maskBuffer)
+        let scaleX = image.extent.width / max(rawMask.extent.width, 1)
+        let scaleY = image.extent.height / max(rawMask.extent.height, 1)
+        let mask = rawMask.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+
+        // Map f 1.4 -> strong bokeh, f 16.0 -> sharp
+        let sigma = max(0.0, ((16.0 - aperture) / 14.6) * (accurate ? 34.0 : 20.0))
+
+        var background: CIImage
+        if lighting == .stage {
+            background = CIImage(color: .black).cropped(to: image.extent)
+        } else if sigma > 0.5 {
+            background = image
+                .clampedToExtent()
+                .applyingGaussianBlur(sigma: sigma)
+                .cropped(to: image.extent)
+        } else {
+            background = image
+        }
+
+        var foreground = image
+        switch lighting {
+        case .natural:
+            break
+        case .studio:
+            foreground = image.applyingFilter("CIColorControls", parameters: [
+                kCIInputBrightnessKey: 0.06,
+                kCIInputContrastKey: 1.05
+            ])
+        case .contour:
+            foreground = image.applyingFilter("CIColorControls", parameters: [
+                kCIInputContrastKey: 1.22,
+                kCIInputSaturationKey: 1.05
+            ])
+        case .stage:
+            foreground = image.applyingFilter("CIColorControls", parameters: [
+                kCIInputContrastKey: 1.15
+            ])
+        }
+
+        return foreground.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputBackgroundImageKey: background,
+            kCIInputMaskImageKey: mask
+        ])
+    }
+
+    private func processAndEncodePhoto(_ rawData: Data, context: CaptureRequestContext) -> (data: Data, uti: String) {
+        if context.isRaw {
+            return (rawData, UTType.rawImage.identifier)
+        }
+
+        let wantHEIF = (context.resolution == .heif24 || context.resolution == .heif12)
+        let needsCrop = (context.aspect != .fourThree)
+        let needsFilter = (context.filter != .original)
+        let needsStyle = (context.style != .standard)
+        let needsPortrait = context.applyPortraitDepth
+
+        // Fast path: preserve native HEIF/JPEG bytes & metadata when no edits needed
+        if !needsCrop && !needsFilter && !needsStyle && !needsPortrait {
+            let uti = wantHEIF ? UTType.heic.identifier : UTType.jpeg.identifier
+            return (rawData, uti)
+        }
+
+        guard var ciImage = CIImage(data: rawData, options: [.applyOrientationProperty: true]) else {
+            return (rawData, UTType.jpeg.identifier)
+        }
+
+        if needsPortrait {
+            ciImage = applyPortraitDepthBlur(
+                to: ciImage,
+                aperture: context.aperture,
+                lighting: context.lighting,
+                accurate: true
+            )
+        }
+
+        ciImage = applyStyleAndFilter(to: ciImage, style: context.style, filter: context.filter)
+
         if needsCrop {
             let extent = ciImage.extent
-            let targetRatio = pendingAspect.ratio
+            let targetRatio = context.aspect.ratio
             let currentRatio = extent.width / max(extent.height, 1)
             let cropRect: CGRect
             if currentRatio > targetRatio {
@@ -665,29 +1334,71 @@ final class CameraService: NSObject, ObservableObject {
             ciImage = ciImage.cropped(to: cropRect)
         }
 
-        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent),
-              let jpegData = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.92) else {
-            return data
+        if wantHEIF, let heif = ciContext.heifRepresentation(of: ciImage, format: .RGBA8, colorSpace: colorSpace, options: [:]) {
+            return (heif, UTType.heic.identifier)
         }
-        return jpegData
+
+        if let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent),
+           let jpeg = UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.92) {
+            return (jpeg, UTType.jpeg.identifier)
+        }
+
+        return (rawData, UTType.jpeg.identifier)
     }
 
-    private func savePhotoData(_ rawData: Data) {
-        let finalData = processCapturedPhoto(rawData)
-        if let image = UIImage(data: finalData) {
+    private func finalizeCaptureIfReady(uniqueID: Int64) {
+        guard let ctx = pendingCaptures[uniqueID] else { return }
+
+        if ctx.isLivePhoto {
+            guard ctx.photoFinished && ctx.movieFinished else { return }
+        } else {
+            guard ctx.photoFinished else { return }
+        }
+
+        pendingCaptures.removeValue(forKey: uniqueID)
+
+        guard let rawPhotoData = ctx.photoData else {
+            if let url = ctx.liveMovieURL {
+                try? FileManager.default.removeItem(at: url)
+            }
+            return
+        }
+
+        let processed = processAndEncodePhoto(rawPhotoData, context: ctx)
+        if let thumb = UIImage(data: processed.data) {
             DispatchQueue.main.async {
-                self.lastThumbnail = image
+                self.lastThumbnail = thumb
             }
         }
 
+        let movieURL = ctx.isLivePhoto ? ctx.liveMovieURL : nil
+
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
-            guard status == .authorized || status == .limited else { return }
+            guard status == .authorized || status == .limited else {
+                if let movieURL { try? FileManager.default.removeItem(at: movieURL) }
+                return
+            }
+
             PHPhotoLibrary.shared().performChanges({
                 let request = PHAssetCreationRequest.forAsset()
-                request.addResource(with: .photo, data: finalData, options: nil)
-            }, completionHandler: nil)
+                let photoOptions = PHAssetResourceCreationOptions()
+                photoOptions.uniformTypeIdentifier = processed.uti
+                request.addResource(with: .photo, data: processed.data, options: photoOptions)
+
+                if let movieURL, FileManager.default.fileExists(atPath: movieURL.path) {
+                    let videoOptions = PHAssetResourceCreationOptions()
+                    videoOptions.shouldMoveFile = true
+                    request.addResource(with: .pairedVideo, fileURL: movieURL, options: videoOptions)
+                }
+            }) { _, _ in
+                if let movieURL, FileManager.default.fileExists(atPath: movieURL.path) {
+                    try? FileManager.default.removeItem(at: movieURL)
+                }
+            }
         }
     }
+
+    // MARK: - Video Save & Thumbnail Helpers
 
     private func saveVideoFile(at url: URL) {
         generateVideoThumbnail(for: url)
@@ -746,19 +1457,115 @@ final class CameraService: NSObject, ObservableObject {
     }
 }
 
-// MARK: - AVCapturePhotoCaptureDelegate
+// MARK: - AVCaptureVideoDataOutputSampleBufferDelegate (Live Portrait Blur + Pano Stitching)
+
+extension CameraService: AVCaptureVideoDataOutputSampleBufferDelegate {
+    func captureOutput(
+        _ output: AVCaptureOutput,
+        didOutput sampleBuffer: CMSampleBuffer,
+        from connection: AVCaptureConnection
+    ) {
+        guard position == .front,
+              (panoActiveInternal || livePortraitEnabled),
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+
+        if panoActiveInternal {
+            processPanoFrame(ciImage)
+            return
+        }
+
+        // Throttle real-time neural Portrait segmentation to ~15fps to keep device cool
+        let now = CACurrentMediaTime()
+        guard now - lastPortraitFrameAt >= 0.065 else { return }
+        lastPortraitFrameAt = now
+
+        var result = applyPortraitDepthBlur(
+            to: ciImage,
+            aperture: liveApertureValue,
+            lighting: liveLightingMode,
+            accurate: false
+        )
+        result = applyStyleAndFilter(to: result, style: liveStylePreset, filter: liveFilterPreset)
+
+        guard let cgImage = ciContext.createCGImage(result, from: result.extent) else { return }
+        let frame = UIImage(cgImage: cgImage)
+        DispatchQueue.main.async {
+            guard self.livePortraitEnabled, self.position == .front else { return }
+            self.portraitPreviewImage = frame
+        }
+    }
+}
+
+// MARK: - AVCapturePhotoCaptureDelegate (Stills + Live Photos + RAW DNG)
 
 extension CameraService: AVCapturePhotoCaptureDelegate {
+    func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        willCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings
+    ) {
+        sessionQueue.async { [weak self] in
+            guard let self, let config = self.activeCaptureConfig else { return }
+            self.pendingCaptures[resolvedSettings.uniqueID] = config
+            self.activeCaptureConfig = nil
+        }
+    }
+
     func photoOutput(
         _ output: AVCapturePhotoOutput,
         didFinishProcessingPhoto photo: AVCapturePhoto,
         error: Error?
     ) {
+        let id = photo.resolvedSettings.uniqueID
+        let data = (error == nil) ? photo.fileDataRepresentation() : nil
+
         DispatchQueue.main.async {
             self.isCapturingPhoto = false
         }
-        guard error == nil, let data = photo.fileDataRepresentation() else { return }
-        savePhotoData(data)
+
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if var ctx = self.pendingCaptures[id] {
+                ctx.photoData = data
+                ctx.photoFinished = true
+                self.pendingCaptures[id] = ctx
+                self.finalizeCaptureIfReady(uniqueID: id)
+            } else if var ctx = self.activeCaptureConfig {
+                ctx.photoData = data
+                ctx.photoFinished = true
+                self.pendingCaptures[id] = ctx
+                self.activeCaptureConfig = nil
+                self.finalizeCaptureIfReady(uniqueID: id)
+            }
+        }
+    }
+
+    func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        didFinishProcessingLivePhotoToMovieFileAt outputFileURL: URL,
+        duration: CMTime,
+        photoDisplayTime: CMTime,
+        resolvedSettings: AVCaptureResolvedPhotoSettings,
+        error: Error?
+    ) {
+        let id = resolvedSettings.uniqueID
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            guard var ctx = self.pendingCaptures[id] else {
+                try? FileManager.default.removeItem(at: outputFileURL)
+                return
+            }
+            if error == nil {
+                ctx.liveMovieURL = outputFileURL
+            } else {
+                try? FileManager.default.removeItem(at: outputFileURL)
+                ctx.liveMovieURL = nil
+            }
+            ctx.movieFinished = true
+            self.pendingCaptures[id] = ctx
+            self.finalizeCaptureIfReady(uniqueID: id)
+        }
     }
 }
 

@@ -145,8 +145,6 @@ struct CameraMainView: View {
     @State private var exposureDragStartEV: Double?
 
     @State private var panoArrowMovesRight = true
-    @State private var panoActive = false
-    @State private var panoProgress: CGFloat = 0.0
 
     @State private var modeDragOffset: CGFloat = 0
     @State private var lastHoveredModeIndex: Int = 4
@@ -209,14 +207,14 @@ struct CameraMainView: View {
                 handleShutterTap()
             }
             camera.startVolumeShutterObserver()
+            syncPortraitSettings()
             applyShortcutIfPending(router.pendingAction)
         }
         .onChange(of: camera.position) { _ in
-            panoActive = false
-            panoProgress = 0
             focusPoint = nil
             exposureDragStartEV = nil
             showLightingPicker = false
+            syncPortraitSettings()
         }
         .onChange(of: router.pendingAction) { action in
             applyShortcutIfPending(action)
@@ -225,23 +223,45 @@ struct CameraMainView: View {
             if let idx = CameraMode.allCases.firstIndex(of: newMode) {
                 lastHoveredModeIndex = idx
             }
-            panoActive = false
-            panoProgress = 0
             showLightingPicker = false
             countdownTask?.cancel()
             countdownRemaining = 0
             if camera.isRecording {
                 camera.stopRecording()
             }
+            if camera.isPanoCapturing {
+                camera.cancelPanoCapture()
+            }
             if newMode != .photo && newMode != .portrait && newMode != .cinematic {
                 withAnimation(.easeOut(duration: 0.18)) {
                     showApertureDial = false
                 }
             }
+            camera.setPipelineMode(isVideoStyle: newMode.isVideoStyle, isSloMo: newMode == .sloMo)
             if newMode == .video {
                 camera.applyVideoQuality(VideoQualityPreset.allCases[videoQualityIndex])
             }
+            syncPortraitSettings()
         }
+        .onChange(of: depthEnabled) { _ in syncPortraitSettings() }
+        .onChange(of: apertureValue) { _ in syncPortraitSettings() }
+        .onChange(of: portraitLighting) { _ in syncPortraitSettings() }
+        .onChange(of: activeFilter) { _ in syncPortraitSettings() }
+        .onChange(of: photoStyle) { _ in syncPortraitSettings() }
+    }
+
+    private var isPortraitBlurActive: Bool {
+        depthEnabled || mode == .portrait || mode == .cinematic
+    }
+
+    private func syncPortraitSettings() {
+        camera.updateLivePortraitSettings(
+            enabled: isPortraitBlurActive && camera.position == .front,
+            aperture: apertureValue,
+            lighting: portraitLighting,
+            filter: activeFilter,
+            style: photoStyle
+        )
     }
 
     // MARK: - Top Compact Icon Cluster
@@ -270,7 +290,7 @@ struct CameraMainView: View {
                         camera.applyVideoQuality(all[videoQualityIndex])
                         selectionHaptic.selectionChanged()
                     } label: {
-                        Text(VideoQualityPreset.allCases[videoQualityIndex].rawValue)
+                        Text(camera.activeVideoBadge)
                             .font(.system(size: 12, weight: .bold))
                             .foregroundStyle(.white.opacity(0.95))
                             .padding(.horizontal, 10)
@@ -282,7 +302,7 @@ struct CameraMainView: View {
             } else if mode == .sloMo {
                 HStack(spacing: 22) {
                     flashTopButton
-                    Text("HD · 240")
+                    Text(camera.activeSloMoBadge)
                         .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(.white.opacity(0.95))
                         .padding(.horizontal, 10)
@@ -416,19 +436,29 @@ struct CameraMainView: View {
                 // Live preview ONLY on front selfie camera; back camera stays 100% pure black.
                 Group {
                     if camera.position == .front && camera.isFrontAuthorized {
-                        CameraPreviewView(session: camera.session)
-                            .scaleEffect(frontZoomedIn ? 1.28 : 1.0)
-                            .saturation(previewSaturation)
-                            .contrast(previewContrast)
-                            .brightness(previewBrightness)
-                            .overlay {
-                                if photoStyle == .warm {
-                                    Color.orange.opacity(0.11).blendMode(.softLight)
-                                } else if photoStyle == .cool {
-                                    Color.cyan.opacity(0.11).blendMode(.softLight)
+                        ZStack {
+                            CameraPreviewView(session: camera.session)
+                                .saturation(previewSaturation)
+                                .contrast(previewContrast)
+                                .brightness(previewBrightness)
+                                .overlay {
+                                    if photoStyle == .warm {
+                                        Color.orange.opacity(0.11).blendMode(.softLight)
+                                    } else if photoStyle == .cool {
+                                        Color.cyan.opacity(0.11).blendMode(.softLight)
+                                    }
                                 }
+
+                            // Real-time neural Portrait segmentation blur + Stage Light overlay
+                            if isPortraitBlurActive, let portraitImage = camera.portraitPreviewImage {
+                                Image(uiImage: portraitImage)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .allowsHitTesting(false)
                             }
-                            .animation(.spring(response: 0.34, dampingFraction: 0.84), value: frontZoomedIn)
+                        }
+                        .scaleEffect(frontZoomedIn ? 1.28 : 1.0)
+                        .animation(.spring(response: 0.34, dampingFraction: 0.84), value: frontZoomedIn)
                     } else {
                         Color.black
                     }
@@ -659,10 +689,19 @@ struct CameraMainView: View {
     private var panoGuideOverlay: some View {
         VStack(spacing: 12) {
             GeometryReader { geo in
-                ZStack {
+                ZStack(alignment: panoArrowMovesRight ? .leading : .trailing) {
                     Rectangle()
-                        .fill(Color.black.opacity(0.45))
-                        .frame(height: 62)
+                        .fill(Color.black.opacity(0.55))
+                        .frame(height: 64)
+
+                    // Real stitched Panorama preview strip filling in as you pan
+                    if let strip = camera.panoPreviewStrip {
+                        Image(uiImage: strip)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: max(8, geo.size.width * camera.panoProgress), height: 64)
+                            .clipped()
+                    }
 
                     Rectangle()
                         .fill(Color.yellow)
@@ -673,23 +712,25 @@ struct CameraMainView: View {
                         Image(systemName: panoArrowMovesRight ? "arrow.right" : "arrow.left")
                             .font(.system(size: 22, weight: .semibold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 16)
+                            .shadow(color: .black.opacity(0.6), radius: 3)
+                            .padding(.horizontal, 14)
                             .offset(x: panoArrowMovesRight
-                                    ? panoProgress * max(0, geo.size.width - 70)
-                                    : -panoProgress * max(0, geo.size.width - 70))
+                                    ? camera.panoProgress * max(0, geo.size.width - 70)
+                                    : -camera.panoProgress * max(0, geo.size.width - 70))
                         if panoArrowMovesRight { Spacer() }
                     }
                 }
             }
-            .frame(height: 62)
+            .frame(height: 64)
+            .clipped()
             .onTapGesture {
-                guard !panoActive else { return }
+                guard !camera.isPanoCapturing else { return }
                 withAnimation(.easeInOut(duration: 0.2)) {
                     panoArrowMovesRight.toggle()
                 }
             }
 
-            Text(panoActive ? "Keep the arrow on the center line" : "Move iPhone continuously when taking a Panorama")
+            Text(camera.isPanoCapturing ? "Keep the arrow on the center line" : "Move iPhone continuously when taking a Panorama")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.white.opacity(0.9))
                 .multilineTextAlignment(.center)
@@ -1113,8 +1154,6 @@ struct CameraMainView: View {
                         flipTransitionOpacity = 0
                     }
                     frontZoomedIn = false
-                    panoActive = false
-                    panoProgress = 0
                     focusPoint = nil
                     exposureDragStartEV = nil
                 } label: {
@@ -1169,7 +1208,7 @@ struct CameraMainView: View {
                     .frame(width: 78, height: 78)
                     .background(Color.white.opacity(0.08), in: Circle())
 
-                if mode == .pano && panoActive {
+                if mode == .pano && camera.isPanoCapturing {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(Color.white)
                         .frame(width: 30, height: 30)
@@ -1413,18 +1452,7 @@ struct CameraMainView: View {
 
         if mode == .pano {
             impactHaptic.impactOccurred()
-            if panoActive {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    panoActive = false
-                    panoProgress = 0
-                }
-            } else {
-                panoActive = true
-                panoProgress = 0
-                withAnimation(.linear(duration: 6.0)) {
-                    panoProgress = 1.0
-                }
-            }
+            camera.togglePanoCapture(moveRight: panoArrowMovesRight, filter: activeFilter, style: photoStyle)
             return
         }
 
@@ -1433,6 +1461,8 @@ struct CameraMainView: View {
             camera.toggleSelfieRecording()
             return
         }
+
+        let liveOn = (liveSetting != .off) && !isPortraitBlurActive && (resolution != .raw12)
 
         if timerSeconds > 0 {
             countdownTask?.cancel()
@@ -1451,7 +1481,12 @@ struct CameraMainView: View {
                             flash: flash,
                             aspect: aspect,
                             filter: activeFilter,
-                            style: photoStyle
+                            style: photoStyle,
+                            resolution: resolution,
+                            liveEnabled: liveOn,
+                            applyPortraitDepth: isPortraitBlurActive,
+                            aperture: apertureValue,
+                            lighting: portraitLighting
                         )
                     } else {
                         countdownRemaining = remaining
@@ -1463,7 +1498,12 @@ struct CameraMainView: View {
                 flash: flash,
                 aspect: aspect,
                 filter: activeFilter,
-                style: photoStyle
+                style: photoStyle,
+                resolution: resolution,
+                liveEnabled: liveOn,
+                applyPortraitDepth: isPortraitBlurActive,
+                aperture: apertureValue,
+                lighting: portraitLighting
             )
         }
     }
